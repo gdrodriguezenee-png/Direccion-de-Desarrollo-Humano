@@ -14,6 +14,7 @@ body{font-family:'Barlow',sans-serif;background:var(--bg);color:var(--texto);min
 #login-screen{display:flex;align-items:center;justify-content:center;min-height:100vh;
 background:linear-gradient(135deg,#062f33 0%,#0f5257 60%,#16787f 100%);}
 #login-screen.hidden{display:none;}
+#login-screen.encima{position:fixed;inset:0;z-index:450;}
 .login-card{background:#fff;border-radius:16px;padding:40px 44px;width:400px;max-width:95vw;box-shadow:0 12px 50px rgba(0,0,0,.4);}
 .login-logo{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin-bottom:26px;}
 .login-logo .l-box{height:40px;width:auto;display:block;}
@@ -493,7 +494,7 @@ function hojaDe(t){ return PREFIJO_HOJA + t; }
 /* Version de ESTE archivo. Se muestra abajo a la derecha, junto a los
    contadores. Sirve para saber de un vistazo si el navegador esta usando
    la copia nueva o una vieja que quedo en cache. */
-var VERSION_APP = '2026.10.22-8';
+var VERSION_APP = '2026.12.20-9';
 
 function appConfigurada(){
   if(!SCRIPT_URL || SCRIPT_URL.indexOf('PEGAR_AQUI') !== -1) return false;
@@ -527,13 +528,8 @@ var TIPOS = [
 
 var TODOS_TIPOS = ['Memorando','Oficio','Circulares'];
 
-/* El sistema arranca solo con el administrador. Los demas usuarios los
-   crea el admin desde el boton "Usuarios", y quedan guardados en la hoja
-   Cap_Usuarios. Esta lista solo se usa la primera vez, cuando esa hoja
-   todavia esta vacia. */
-var USUARIOS = [
-  {id:'admin', nombre:'Administrador', pass:'admin2026', rol:'admin', tabs:TODOS_TIPOS.slice(), protegido:true}
-];
+/* Los usuarios los entrega el servidor: aqui no se escribe ninguna clave. */
+var USUARIOS = [];
 
 var DB = {};
 for(var ti=0; ti<TIPOS.length; ti++){ DB[TIPOS[ti].id] = []; }
@@ -565,13 +561,11 @@ function filasVista(tipo){
 function buscarIdx(no, anio){
   return (DB[tipoActual]||[]).findIndex(function(d){ return d.no===no && anioDe(d)===anio; });
 }
-/* No esta comprobado que el Apps Script distinga el anio al editar o borrar.
-   Si el mismo N existe en dos anios podria tocar el registro equivocado, asi
-   que se detiene. Poner true solo despues de verificar el Apps Script. */
-var SERVIDOR_DISTINGUE_ANIO = false;
+/* El Apps Script anterior solo se confunde de anio si el registro viejo no
+   tiene anio escrito. El nuevo los distingue siempre. */
 function numeroEnOtroAnio(no, anio){
-  if(SERVIDOR_DISTINGUE_ANIO) return false;
-  var hay=(DB[tipoActual]||[]).some(function(d){ return d.no===no && anioDe(d)!==anio; });
+  if(servidorSeguro) return false;
+  var hay=(DB[tipoActual]||[]).some(function(d){ return d.no===no && !d.anio && anioDe(d)!==anio; });
   if(hay) toast('El N '+no+' existe en dos anios. Para no tocar el equivocado, cambielo en el Google Sheets.','warn');
   return hay;
 }
@@ -619,14 +613,61 @@ function rebuildLoginSelect(){
   if(prev) sel.value=prev;
 }
 
+/* ===== CONEXION SEGURA =====
+   servidorSeguro: null = aun no se sabe, true = el servidor pide sesion,
+   false = Apps Script anterior (funciona como antes hasta que se cambie). */
+var servidorSeguro = null;
+var TOKEN = null;
+var sesionPausada = null;   // id de quien estaba trabajando cuando vencio la sesion
+
+function enviar(body, cb){
+  var enviado = TOKEN, fin = false;
+  function listo(err, r){ if(fin) return; fin=true; clearTimeout(t); setTimeout(function(){ cb(err, r); }, 0); }
+  var t = setTimeout(function(){ listo(new Error('Timeout')); }, 35000);
+  var libre = ['ping','usuarios','entrar'].indexOf(body.accion) !== -1;
+  if(!libre && !TOKEN){ listo(new Error('Sin sesion')); return; }
+  var b = {}; for(var k in body) b[k]=body[k];
+  if(!libre){ b.token=TOKEN; b.sid=usuarioActual ? usuarioActual.id : ''; }
+  fetch(SCRIPT_URL, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:JSON.stringify(b)})
+    .then(function(r){ return r.json(); })
+    .then(function(r){
+      if(r && r.sesion){ if(enviado===TOKEN) sesionVencida(r.error); listo(new Error(r.error)); }
+      else listo(null, r);
+    }, function(){ listo(new Error('Sin conexion')); });
+}
+/* Se pide entrar de nuevo SIN cerrar la ventana abierta: lo escrito no se pierde */
+function sesionVencida(txt){
+  TOKEN = null;
+  sesionPausada = usuarioActual ? usuarioActual.id : null;
+  hideLoad();
+  var ls=document.getElementById('login-screen');
+  ls.classList.add('encima'); ls.style.display='flex';
+  document.getElementById('l-pass').value='';
+  document.getElementById('l-usuario').value=sesionPausada||'';
+  mostrarErrorLogin(txt || 'Su sesion vencio. Ingrese de nuevo.');
+  if(!servidorSeguro) detectarServidor();
+}
+/* El servidor se cambio con la pagina abierta: el Apps Script nuevo lo avisa */
+function pideSesion(data){ if(data && data.sesion){ sesionVencida(data.error); return true; } return false; }
+function mostrarErrorLogin(txt){
+  var e=document.getElementById('login-error'); e.textContent=txt; e.style.display=txt?'block':'none';
+}
+function detectarServidor(cb){
+  enviar({accion:'ping'}, function(err, r){
+    if(!err && r) servidorSeguro = !!r.seguro;
+    if(cb) cb(servidorSeguro!==null);
+  });
+}
+
 function apiGet(tipo,cb){
+  if(servidorSeguro){ enviar({accion:'leer', tipo:hojaDe(tipo)}, cb); return; }
   var cbName='_gs_'+tipo.replace(/[^a-z]/gi,'')+'_'+nombreCallback();
   var s=document.createElement('script');
   var done=false;
   var t=setTimeout(function(){if(!done){done=true;cb(new Error('Timeout'));}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);},15000);
-  window[cbName]=function(data){if(!done){done=true;clearTimeout(t);cb(null,data);}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);};
+  window[cbName]=function(data){if(!done){done=true;clearTimeout(t);if(pideSesion(data))cb(new Error(data.error));else cb(null,data);}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);};
   s.onerror=function(){if(!done){done=true;clearTimeout(t);cb(new Error('Error'));}delete window[cbName];};
-  s.src=SCRIPT_URL+'?accion=leer&tipo='+hojaDe(tipo)+'&callback='+cbName+'&_='+Date.now();
+  s.src=SCRIPT_URL+'?accion=leer&tipo='+hojaDe(tipo)+'&v=2&callback='+cbName+'&_='+Date.now();
   document.head.appendChild(s);
 }
 
@@ -652,25 +693,20 @@ function apiPost(body,cb){
     _b.tipo = hojaDe(body.tipo);
     body = _b;
   }
+  if(servidorSeguro){ enviar(body, cb); return; }
   var cbName='_gsp_'+nombreCallback();
   var s=document.createElement('script');
   var done=false;
   var t=setTimeout(function(){if(!done){done=true;cb(new Error('Timeout'));}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);},15000);
-  window[cbName]=function(data){if(!done){done=true;clearTimeout(t);cb(null,data);}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);};
+  window[cbName]=function(data){if(!done){done=true;clearTimeout(t);if(pideSesion(data))cb(new Error(data.error));else cb(null,data);}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);};
   s.onerror=function(){if(!done){done=true;clearTimeout(t);cb(new Error('Error'));}delete window[cbName];};
-  s.src=SCRIPT_URL+'?data='+encodeURIComponent(JSON.stringify(body))+'&callback='+cbName+'&_='+Date.now();
+  s.src=SCRIPT_URL+'?data='+encodeURIComponent(JSON.stringify(body))+'&v=2&callback='+cbName+'&_='+Date.now();
   document.head.appendChild(s);
 }
 
 function cargarUsuarios(cb){
   apiGet('Usuarios', function(err, rows){
-    if(err){ if(cb) cb(); return; }
-    if(!Array.isArray(rows) || rows.length === 0){
-      guardarUsuariosEnSheets();
-      rebuildLoginSelect();
-      if(cb) cb();
-      return;
-    }
+    if(err || !Array.isArray(rows) || !rows.length){ if(cb) cb(err || new Error('Sin usuarios')); return; }
     var lista = [];
     for(var i=0; i<rows.length; i++){
       var r=rows[i];
@@ -696,7 +732,17 @@ function cargarUsuarios(cb){
   });
 }
 
-function guardarUsuariosEnSheets(){
+/* Nombres para la lista de entrada */
+function cargarNombres(cb){
+  if(!servidorSeguro){ cargarUsuarios(cb); return; }
+  enviar({accion:'usuarios'}, function(err, lista){
+    if(err || !Array.isArray(lista) || !lista.length){ if(cb) cb(err || new Error('Sin usuarios')); return; }
+    USUARIOS = lista; rebuildLoginSelect();
+    if(cb) cb();
+  });
+}
+
+function guardarUsuariosEnSheets(propia){
   var filas = [];
   for(var i=0; i<USUARIOS.length; i++){
     var u=USUARIOS[i];
@@ -704,8 +750,17 @@ function guardarUsuariosEnSheets(){
     filas.push([u.id, u.nombre, u.pass, u.rol, u.protegido?'true':'false', tabsStr]);
   }
   apiPost({accion:'reescribir', tipo:'Usuarios', filas:filas}, function(err,res){
-    if(!err&&res&&res.ok) syncStatus('ok','Sincronizado');
-    else syncStatus('err','Error guardando usuarios');
+    if(!err&&res&&res.ok){
+      syncStatus('ok','Sincronizado');
+      if(servidorSeguro){
+        for(var k=0;k<USUARIOS.length;k++) USUARIOS[k].pass='';
+        if(propia) sesionVencida('Cambio su contrasena. Ingrese con la nueva.');
+      }
+    } else {
+      syncStatus('err','Error guardando usuarios');
+      toast('No se guardo el cambio de usuarios: '+((res&&res.error)||'sin conexion'),'error');
+      cargarUsuarios(function(){ if(usuarioActual) renderUsuarios(); });   // vuelve a lo que hay en el servidor
+    }
   });
 }
 
@@ -716,9 +771,17 @@ if(!appConfigurada()){
 } else {
   document.getElementById('l-usuario').innerHTML = '<option value="">Cargando usuarios...</option>';
   document.getElementById('btn-ingresar').disabled = true;
-  cargarUsuarios(function(){
-    rebuildLoginSelect();
-    document.getElementById('btn-ingresar').disabled = false;
+  iniciarLogin();
+}
+function iniciarLogin(){
+  function fallo(){ mostrarErrorLogin('Sin conexion con el servidor. Reintentando...'); setTimeout(iniciarLogin, 5000); }
+  detectarServidor(function(ok){
+    if(!ok){ fallo(); return; }
+    cargarNombres(function(err){
+      if(err){ fallo(); return; }
+      mostrarErrorLogin('');
+      document.getElementById('btn-ingresar').disabled = false;
+    });
   });
 }
 
@@ -734,6 +797,15 @@ function doLogin(){
   err.style.display='none';
   if(!pass){ err.textContent='Escriba su contrasena.'; err.style.display='block';
              document.getElementById('btn-ingresar').disabled=false; return; }
+  if(servidorSeguro){
+    enviar({accion:'entrar', id:uid, pass:pass}, function(e, r){
+      document.getElementById('btn-ingresar').disabled=false;
+      if(e || !r || !r.ok){ mostrarErrorLogin((r&&r.error)||'Sin conexion con el servidor. Intente de nuevo.'); return; }
+      TOKEN = r.token;
+      completarLogin(r.usuario);
+    });
+    return;
+  }
   function buscarUsuario(){
     for(var i=0;i<USUARIOS.length;i++){
       if(USUARIOS[i].id===uid && String(USUARIOS[i].pass)===String(pass)) return USUARIOS[i];
@@ -753,6 +825,20 @@ function doLogin(){
   function completarLogin(u){
     document.getElementById('btn-ingresar').disabled=false;
     err.style.display='none';
+    document.getElementById('l-pass').value='';
+    var misma = sesionPausada && sesionPausada===u.id;
+    sesionPausada=null;
+    document.getElementById('login-screen').classList.remove('encima');
+    if(misma){          // la misma persona vuelve: sigue exactamente donde estaba
+      usuarioActual=u;
+      document.getElementById('login-screen').style.display='none';
+      cargandoAhora=false;
+      verificarBackend(function(){ procesarCola(true); });
+      cargarDatos(true);
+      if(u.rol==='admin') cargarUsuarios();
+      return;
+    }
+    limpiarPantalla();
     usuarioActual=u;
     archivoAnio=null;   // siempre se entra al anio en curso
     document.getElementById('hdr-nombre').textContent=u.nombre;
@@ -767,7 +853,9 @@ function doLogin(){
     var permitidos2=tiposPermitidos();
     if(permitidos2.length>0) cambiarTab(permitidos2[0].id, true);
     // Carga completa UNA sola vez al entrar
+    cargandoAhora=false;
     cargarDatos(false);
+    if(servidorSeguro && u.rol==='admin') cargarUsuarios();
     verificarBackend();     // ¿el Apps Script ya es el nuevo?
     iniciarCola();          // reanuda lo que quedo pendiente de enviar
     clearInterval(reloadTimer);
@@ -793,7 +881,18 @@ function intentarSalir(){
 
 /* Esta app es independiente: no pertenece a ningun portal ni panel de
    modulos. Al cerrar sesion se vuelve a su propia pantalla de ingreso. */
+/* Que quien entra despues no vea ventanas ni datos de la persona anterior */
+function limpiarPantalla(){
+  var m=document.querySelectorAll('.modal-overlay.show');
+  for(var i=0;i<m.length;i++) m[i].classList.remove('show');
+  cerrarModal();
+  for(var j=0;j<TIPOS.length;j++) DB[TIPOS[j].id]=[];
+  BITACORA=[];
+}
 function doLogout(){
+  clearInterval(colaTimer);
+  TOKEN=null; sesionPausada=null;
+  limpiarPantalla();
   clearInterval(reloadTimer);
   clearInterval(resPollTimer);
   usuarioActual=null;
@@ -957,13 +1056,14 @@ function filaAObjCirug(f){
 
 // Peticion JSONP a leerTodo: trae los 6 tipos en una sola llamada
 function apiGetTodo(cb){
+  if(servidorSeguro){ enviar({accion:'leerTodo'}, cb); return; }
   var cbName='_gst_'+nombreCallback();
   var s=document.createElement('script');
   var done=false;
   var t=setTimeout(function(){if(!done){done=true;cb(new Error('Timeout'));}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);},20000);
-  window[cbName]=function(data){if(!done){done=true;clearTimeout(t);cb(null,data);}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);};
+  window[cbName]=function(data){if(!done){done=true;clearTimeout(t);if(pideSesion(data))cb(new Error(data.error));else cb(null,data);}delete window[cbName];if(s.parentNode)s.parentNode.removeChild(s);};
   s.onerror=function(){if(!done){done=true;clearTimeout(t);cb(new Error('Error'));}delete window[cbName];};
-  s.src=SCRIPT_URL+'?accion=leerTodo&callback='+cbName+'&_='+Date.now();
+  s.src=SCRIPT_URL+'?accion=leerTodo&v=2&callback='+cbName+'&_='+Date.now();
   document.head.appendChild(s);
 }
 
@@ -1466,10 +1566,9 @@ function colaGuardar(){
 // Numero de referencia que se muestra al abrir la ventana.
 // Es solo informativo: el definitivo lo pone el servidor.
 function numeroAproximado(tipo){
-  var anio=String(new Date().getFullYear());
   var lista=DB[tipo]||[], mx=0;
   for(var i=0;i<lista.length;i++){
-    if(String(lista[i].anio||anio)!==anio) continue;
+    if(anioDe(lista[i])!==anioEnCurso()) continue;
     if(Number(lista[i].no)>mx) mx=Number(lista[i].no);
   }
   for(var j=0;j<COLA.length;j++) if(COLA[j].tipo===tipo) mx++;   // los que ya estan en cola
@@ -1521,7 +1620,12 @@ function procesarCola(inmediato){
   if(!COLA.length){ if(!guardandoAhora) syncStatus('ok','Sincronizado'); return; }
 
   var it = null;
-  for(var i=0;i<COLA.length;i++){ if(!COLA[i].proximo || COLA[i].proximo<=Date.now()){ it=COLA[i]; break; } }
+  var permit = tiposPermitidos().map(function(t){ return t.id; });
+  if(servidorSeguro && !TOKEN) return;      // espera a que se ingrese de nuevo
+  for(var i=0;i<COLA.length;i++){
+    if(permit.indexOf(COLA[i].tipo)===-1) continue;   // de una seccion que esta persona no maneja
+    if(!COLA[i].proximo || COLA[i].proximo<=Date.now()){ it=COLA[i]; break; }
+  }
   if(!it) return;
 
   if(!enLinea() && !inmediato && it.intentos>0){
@@ -1584,11 +1688,11 @@ function procesarCola(inmediato){
     }
 
     if(!err && res && res.ok===false){
-      // El servidor contesto y rechazo el registro: no tiene caso reintentar
-      quitarDeCola(it.opId);
+      // El servidor lo rechazo: queda en la lista para reintentar o descartar, no se borra lo escrito
+      it.intentos++; it.proximo = Date.now()+60000; it.ultimoError = String(res.error||''); colaGuardar();
       hideLoad(); guardandoAhora=false; render();
       syncStatus('err','Rechazado por el servidor');
-      toast('El servidor rechazo el registro: '+(res.error||'motivo desconocido'),'error');
+      toast('No se guardo todavia: '+(res.error||'motivo desconocido')+'. Queda pendiente.','error');
       return;
     }
 
@@ -1650,8 +1754,7 @@ function guardar(){
     if(!remite||!resp){toast('Complete destinatario y responsable','warn');return;}
   }
   if(esEdicion && !noVal){toast('Error en el N de registro','error');return;}
-  // El numero apartado se usa tal cual: no se recalcula ni se cede
-  cerrarModal();
+  if(!esEdicion) cerrarModal();   // al editar se cierra hasta que el servidor confirme
   var datos=DB[tipoActual];
   if(!esEdicion){
     // No se escribe directo: el registro entra en la cola de envio.
@@ -1666,7 +1769,7 @@ function guardar(){
     var idxLocal = -1;
     for(var k=0;k<datos.length;k++){ if(datos[k].no===noEdicion && anioDe(datos[k])===anioOrig){ idxLocal=k; break; } }
     var orig = idxLocal!==-1 ? datos[idxLocal] : null;
-    var anioEdit = orig ? (orig.anio || anioActual) : anioActual;
+    var anioEdit = (orig && orig.anio) || String(anioOrig);
     guardandoAhora = true;
     showLoad('Actualizando...');
     var esCirugEdit=(tipoActual==='Cirugia');
@@ -1677,9 +1780,9 @@ function guardar(){
       if(!err&&res&&res.ok){
         var nuevoObj={no:noVal,remite:remite,resp:resp,fecha:fecha,asunto:asunto,fact:fact,clave:clave,centro:centro,hospital:hospital,monto:monto,diagnostico:diagnostico,anio:anioEdit,nueva:false};
         if(idxLocal!==-1) datos[idxLocal]=nuevoObj; else datos.push(nuevoObj);
-        poblarResp(); render(); syncStatus('ok','Sincronizado'); toast('Registro N '+noVal+' actualizado');
+        cerrarModal(); poblarResp(); render(); syncStatus('ok','Sincronizado'); toast('Registro N '+noVal+' actualizado');
         registrarBitacora('Edito', getTipo(tipoActual).label, noVal, 'Registro modificado');
-      } else { toast('Error al actualizar','error'); syncStatus('err','Error al actualizar'); }
+      } else { toast('No se guardo: '+((res&&res.error)||'sin conexion')+'. Intente de nuevo.','error'); syncStatus('err','Error al actualizar'); }
       hideLoad();
     });
   }
@@ -1707,7 +1810,7 @@ function eliminarConfirmado(idx){
       DB[tipoActual].splice(idx,1); actualizarTabs(); poblarResp(); render();
       syncStatus('ok','Sincronizado'); toast('Registro N '+d.no+' eliminado','warn');
       registrarBitacora('Elimino', getTipo(tipoActual).label, d.no, 'Registro eliminado');
-    } else { toast('Error al eliminar','error'); }
+    } else { toast('No se elimino: '+((res&&res.error)||'sin conexion'),'error'); }
     hideLoad();
   });
 }
@@ -2107,7 +2210,14 @@ function ejecutarImport(){
   siguiente();
 }
 
-function abrirUsuarios(){ renderUsuarios(); document.getElementById('modal-usu').classList.add('show'); }
+function abrirUsuarios(){
+  showLoad('Cargando usuarios...');
+  cargarUsuarios(function(err){      // siempre la lista del servidor: nunca se guarda sobre una incompleta
+    hideLoad();
+    if(err){ toast('No se pudo leer la lista de usuarios','error'); return; }
+    renderUsuarios(); document.getElementById('modal-usu').classList.add('show');
+  });
+}
 function cerrarUsuarios(){ document.getElementById('modal-usu').classList.remove('show'); }
 
 function renderUsuarios(){
@@ -2125,12 +2235,13 @@ function renderUsuarios(){
       acciones+='<button class="btn btn-danger btn-sm" data-uid="'+u.id+'" onclick="borrarUsuario(this.dataset.uid)">Borrar</button>';
     } else {
       acciones='<span style="font-size:11px;color:#7b9491">'+(esSelf?'(sesion activa)':'(protegido)')+'</span>';
+      if(esSelf) acciones+=' <button class="btn btn-primary btn-sm" data-uid="'+u.id+'" onclick="cambiarPass(this.dataset.uid)">Cambiar mi clave</button>';
     }
     var tr=document.createElement('tr');
     tr.innerHTML='<td><div class="u-av">'+u.nombre.charAt(0).toUpperCase()+'</div></td>'
       +'<td><strong>'+u.nombre+'</strong></td>'
       +'<td><code style="font-size:12px;color:#16787f">'+u.id+'</code></td>'
-      +'<td><span style="font-family:monospace;font-size:12px;color:#7b9491">'+u.pass+'</span></td>'
+      +'<td><span style="font-family:monospace;font-size:12px;color:#7b9491">&bull;&bull;&bull;&bull;</span></td>'
       +'<td>'+rolHtml+'</td>'
       +'<td style="white-space:nowrap">'+acciones+'</td>';
     tbody.appendChild(tr);
@@ -2193,7 +2304,7 @@ function cambiarPass(uid){
       var nueva=prompt('Nueva contrasena para '+USUARIOS[i].nombre+':');
       if(!nueva||nueva.trim().length<4){toast('Contrasena muy corta (min 4 caracteres)','warn');return;}
       USUARIOS[i].pass=nueva.trim();
-      renderUsuarios(); guardarUsuariosEnSheets();
+      renderUsuarios(); guardarUsuariosEnSheets(uid===usuarioActual.id);
       toast('Contrasena de '+USUARIOS[i].nombre+' actualizada');
       return;
     }
@@ -2255,6 +2366,7 @@ function registrarBitacora(accion, tipo, no, detalle){
   var fecha = new Date().toLocaleString('es-HN');
   var usuario = usuarioActual ? usuarioActual.nombre : 'Desconocido';
   BITACORA.unshift({fecha:fecha,usuario:usuario,accion:accion,tipo:tipo,no:no,detalle:detalle||''});
+  if(servidorSeguro) return;   // la escribe el propio servidor
   apiPost({accion:'agregar',tipo:'bitacora',cols:[fecha,usuario,accion,tipo,String(no),detalle||'']},
     function(err,res){ if(err||!res||!res.ok) console.log('Bitacora error'); });
 }
