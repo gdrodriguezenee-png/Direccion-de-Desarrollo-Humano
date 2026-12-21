@@ -37,6 +37,14 @@ header{background:#0f5257;color:#fff;padding:13px 24px;display:flex;align-items:
 .btn-hdr{font-family:'Barlow Condensed',sans-serif;font-size:13px;font-weight:600;padding:6px 14px;border-radius:6px;cursor:pointer;}
 .btn-usu{border:none;background:#e8702a;color:#0f5257;}.btn-usu:hover{background:#cf5f1d;}
 .btn-sal{border:1.5px solid rgba(255,255,255,.3);background:transparent;color:#fff;}.btn-sal:hover{background:rgba(255,255,255,.12);}
+
+/* ---- Archivo de anios anteriores ---- */
+.tabs-bar{overflow-y:hidden;}
+.arch-zona{margin-left:auto;display:flex;align-items:center;gap:6px;}
+.arch-btn{font-family:inherit;font-size:12px;font-weight:700;padding:6px 12px;border-radius:6px;border:1.5px solid #b9c4d2;background:#f4f6f9;color:#4a5a6a;cursor:pointer;white-space:nowrap;}
+.arch-btn:hover{background:#e6ebf2;}
+.arch-btn.volver{background:#8a5a00;border-color:#8a5a00;color:#fff;}
+.arch-aviso{display:none;background:#fff4d6;border-bottom:1px solid #e6c97a;color:#6b4700;padding:9px 24px;font-size:13px;}
 .tabs-bar{background:#fff;border-bottom:3px solid #d5e3e1;padding:0 24px;display:flex;gap:2px;overflow-x:auto;}
 .tab-btn{font-family:'Barlow Condensed',sans-serif;font-size:13px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;padding:11px 16px 9px;border:none;background:transparent;cursor:pointer;border-bottom:3px solid transparent;margin-bottom:-3px;display:flex;align-items:center;gap:7px;white-space:nowrap;color:#7b9491;}
 .tab-btn:hover{color:#14302e;}
@@ -192,16 +200,14 @@ tbody tr.reservada:hover{background:#fbead0!important;}
   </header>
 
   <div class="tabs-bar" id="tabs-bar"></div>
+  <div class="arch-aviso" id="arch-aviso"></div>
 
   <div class="toolbar">
     <div><span class="tlabel">Buscar</span><input type="text" id="buscar" placeholder="N, destinatario, asunto..."></div>
     <div><span class="tlabel">Responsable</span><select id="filtro-resp"><option value="">Todos</option></select></div>
     <div><span class="tlabel">Destinatario</span><select id="filtro-dest"><option value="">Todos</option></select></div>
-    <div><span class="tlabel">Año</span>
-      <select id="filtro-anio"><option value="">Todos</option></select>
-    </div>
     <div style="margin-left:auto;display:flex;align-items:flex-end;gap:8px;">
-      <button class="btn btn-acento" onclick="abrirModal()">+ Nuevo</button>
+      <button class="btn btn-acento" id="btn-nuevo" onclick="abrirModal()">+ Nuevo</button>
       <button class="btn btn-primary" onclick="recargar()">Actualizar</button>
       <button class="btn btn-verde" id="btn-importar" style="display:none" onclick="abrirImportar()">Importar</button>
     </div>
@@ -537,6 +543,50 @@ var usuarioActual = null;
 var tipoActual = 'Memorando';
 var editIdx = null;
 var editNo = null; // Número original del registro en edición
+var editAnio = null; // Anio de ese registro: el mismo N puede existir en dos anios
+
+/* ===== CAMBIO DE ANIO =====
+   Se muestra solo el anio en curso; los anteriores se abren con el boton
+   "Archivo". Nada se borra: todos los anios siguen en la misma hoja. */
+var ANIO_BASE = 2026;
+var archivoAnio = null;   // null = anio en curso
+function anioEnCurso(){ return Math.max(ANIO_BASE, new Date().getFullYear()); }
+function anioVista(){ return archivoAnio || anioEnCurso(); }
+/* Los anios imposibles (2006, 2020, 2029: fechas mal escritas al importar)
+   se muestran en el archivo 2026, que es a donde pertenecen. */
+function anioDe(d){
+  var a=Number(d.anio)||ANIO_BASE;
+  return (a<ANIO_BASE||a>anioEnCurso()) ? ANIO_BASE : a;
+}
+function filasVista(tipo){
+  var a=anioVista();
+  return (DB[tipo]||[]).filter(function(d){ return anioDe(d)===a; });
+}
+function buscarIdx(no, anio){
+  return (DB[tipoActual]||[]).findIndex(function(d){ return d.no===no && anioDe(d)===anio; });
+}
+/* No esta comprobado que el Apps Script distinga el anio al editar o borrar.
+   Si el mismo N existe en dos anios podria tocar el registro equivocado, asi
+   que se detiene. Poner true solo despues de verificar el Apps Script. */
+var SERVIDOR_DISTINGUE_ANIO = false;
+function numeroEnOtroAnio(no, anio){
+  if(SERVIDOR_DISTINGUE_ANIO) return false;
+  var hay=(DB[tipoActual]||[]).some(function(d){ return d.no===no && anioDe(d)!==anio; });
+  if(hay) toast('El N '+no+' existe en dos anios. Para no tocar el equivocado, cambielo en el Google Sheets.','warn');
+  return hay;
+}
+function verArchivo(anio){ archivoAnio=anio; cambiarTab(tipoActual, true); }
+function pintarAnio(){
+  var actual=anioEnCurso(), html='';
+  if(archivoAnio) html='<button class="arch-btn volver" onclick="verArchivo(null)">&#8617; Volver a '+actual+'</button>';
+  else for(var a=actual-1;a>=ANIO_BASE;a--) html+='<button class="arch-btn" onclick="verArchivo('+a+')">&#128451; Archivo '+a+'</button>';
+  var z=document.getElementById('arch-zona');
+  if(z) z.innerHTML=html;
+  var av=document.getElementById('arch-aviso');
+  av.style.display=archivoAnio?'block':'none';
+  av.innerHTML=archivoAnio?'&#128451; Esta viendo el <strong>archivo '+archivoAnio+'</strong>. Los documentos nuevos se crean en '+actual+'.':'';
+  document.getElementById('btn-nuevo').style.display=archivoAnio?'none':'';
+}
 var sortCol = null;
 var sortAsc = true;
 var reloadTimer = null;
@@ -704,6 +754,7 @@ function doLogin(){
     document.getElementById('btn-ingresar').disabled=false;
     err.style.display='none';
     usuarioActual=u;
+    archivoAnio=null;   // siempre se entra al anio en curso
     document.getElementById('hdr-nombre').textContent=u.nombre;
     document.getElementById('hdr-rol').textContent=u.rol==='admin'?'Administrador':'Usuario';
     document.getElementById('hdr-avatar').textContent=u.nombre.charAt(0).toUpperCase();
@@ -792,6 +843,9 @@ function construirTabs(){
     (function(tid){ btn.onclick=function(){ cambiarTab(tid); }; })(t.id);
     bar.appendChild(btn);
   }
+  var z=document.createElement('div');
+  z.className='arch-zona'; z.id='arch-zona';
+  bar.appendChild(z);
   actualizarTabs();
 }
 
@@ -801,10 +855,12 @@ function actualizarTabs(){
   var btns=bar.getElementsByTagName('button');
   for(var i=0;i<btns.length;i++){
     var tid=btns[i].getAttribute('data-t');
+    if(!tid) continue;
     var t=getTipo(tid);
-    btns[i].innerHTML='<span class="ti">'+t.icon+'</span><span class="tl">'+t.label+'</span><span class="tc">'+(DB[tid]?DB[tid].length:0)+'</span>';
+    btns[i].innerHTML='<span class="ti">'+t.icon+'</span><span class="tl">'+t.label+'</span><span class="tc">'+filasVista(tid).length+'</span>';
     btns[i].className='tab-btn'+(tid===tipoActual?' active':'');
   }
+  pintarAnio();
 }
 
 function actualizarCabeceras(){
@@ -826,7 +882,6 @@ function cambiarTab(tipo, sinRecarga){
   document.getElementById('buscar').value='';
   document.getElementById('filtro-dest').value='';
   document.getElementById('filtro-resp').value='';
-  document.getElementById('filtro-anio').value=String(new Date().getFullYear());
   var t=getTipo(tipo);
   document.getElementById('tipo-label').innerHTML='<span class="tipo-badge" style="background:'+t.color+'">'+t.icon+' '+t.label+'</span>';
   actualizarCabeceras(); actualizarTabs(); poblarResp(); render();
@@ -1030,7 +1085,7 @@ function formatMonto(v){
 
 function poblarResp(){
   var resps=[];
-  var datos=DB[tipoActual]||[];
+  var datos=filasVista(tipoActual);
   for(var i=0;i<datos.length;i++){
     if(datos[i].resp&&resps.indexOf(datos[i].resp.trim())===-1) resps.push(datos[i].resp.trim());
   }
@@ -1041,14 +1096,13 @@ function poblarResp(){
   for(var j=0;j<resps.length;j++) sel.innerHTML+='<option value="'+resps[j]+'">'+resps[j]+'</option>';
   sel.value=prev;
   poblarDestinatarios();
-  poblarAnios();
 }
 
 /* Los filtros no traen nada fijo de antemano: se van armando solos con los
    valores que realmente aparecen en los documentos capturados. Si manana
    escriben un destinatario nuevo, al refrescar ya sale en la lista. */
 function poblarDestinatarios(){
-  var datos=DB[tipoActual]||[];
+  var datos=filasVista(tipoActual);
   var dests=[];
   for(var i=0;i<datos.length;i++){
     var v=(datos[i].remite||'').trim();
@@ -1066,30 +1120,12 @@ function poblarDestinatarios(){
   if(sel.value!==prev) sel.value='';   // el destinatario anterior ya no existe
 }
 
-function poblarAnios(){
-  var datos=DB[tipoActual]||[];
-  var anios=[];
-  var anioActual=String(new Date().getFullYear());
-  for(var i=0;i<datos.length;i++){
-    var a=datos[i].anio||anioActual;
-    if(anios.indexOf(a)===-1) anios.push(a);
-  }
-  anios.sort().reverse();
-  var sel=document.getElementById('filtro-anio');
-  var prev=sel.value||anioActual;
-  sel.innerHTML='<option value="">Todos</option>';
-  for(var j=0;j<anios.length;j++) sel.innerHTML+='<option value="'+anios[j]+'">'+anios[j]+'</option>';
-  if(anios.indexOf(anioActual)!==-1) sel.value=prev||anioActual;
-  else sel.value=prev;
-}
-
 function render(){
   var q=document.getElementById('buscar').value.toLowerCase();
   var resp=document.getElementById('filtro-resp').value;
   var dest=document.getElementById('filtro-dest').value;
-  var anioFil=document.getElementById('filtro-anio').value;
-  var anioActual2=String(new Date().getFullYear());
-  var datos=DB[tipoActual]||[];
+  var anioActual2=String(ANIO_BASE);
+  var datos=filasVista(tipoActual);
   // Numeros repetidos: marca los duplicados que ya existan en la hoja
   var _cta={}, DUP={};
   for(var z=0;z<datos.length;z++){
@@ -1102,12 +1138,10 @@ function render(){
   for(var i=0;i<datos.length;i++){
     var d=datos[i];
     var txt=(d.no+' '+d.remite+' '+d.resp+' '+d.fecha+' '+(d.asunto||'')+(d.diagnostico||'')+(d.clave||'')+(d.hospital||'')).toLowerCase();
-    var dAnio = d.anio || anioActual2;
     if(
       (!q||txt.indexOf(q)!==-1) &&
       (!resp||d.resp.trim()===resp) &&
-      (!dest||(d.remite||'').trim()===dest) &&
-      (!anioFil||dAnio===anioFil)
+      (!dest||(d.remite||'').trim()===dest)
     ) filtrados.push(d);
   }
   if(sortCol){
@@ -1130,8 +1164,9 @@ function render(){
       var ri=datos.indexOf(d);
       var tr=document.createElement('tr');
       if(d.nueva) tr.classList.add('nueva');
-      var btnE='<button class="btn btn-primary btn-sm" onclick="editarPorNo('+d.no+')">Editar</button>';
-      var btnD='<button class="btn btn-danger btn-sm" style="margin-left:4px" onclick="eliminarPorNo('+d.no+')">Borrar</button>';
+      var btnE='<button class="btn btn-primary btn-sm" onclick="editarPorNo('+d.no+','+anioDe(d)+')">Editar</button>';
+      var btnD='<button class="btn btn-danger btn-sm" style="margin-left:4px" onclick="eliminarPorNo('+d.no+','+anioDe(d)+')">Borrar</button>';
+      if(archivoAnio) btnD='';
       var _dup = DUP[(d.anio||anioActual2)+'#'+d.no];
       if(_dup) tr.classList.add('duplicada');
       var html='<td class="num">'+d.no+(_dup?' <span class="dup-badge" title="Hay mas de un registro con este numero">REPETIDO</span>':'')+'</td>';
@@ -1147,7 +1182,7 @@ function render(){
     }
   }
   // Filas pendientes: registros en cola que aun no confirma el servidor
-  var sinFiltros = (!q && !resp && !dest && (!anioFil || anioFil===anioActual2));
+  var sinFiltros = (!q && !resp && !dest && !archivoAnio);
   if(sinFiltros){
     var pend = colaPendientes(tipoActual);
     for(var k=pend.length-1;k>=0;k--){
@@ -1268,7 +1303,7 @@ function abrirModal(idx){
 
 function abrirModalDirecto(m){
   var datos=DB[tipoActual]||[];
-  editIdx=datos.findIndex(function(d){return d.no===m.no;});
+  editIdx=datos.indexOf(m);
   var t=getTipo(tipoActual);
   document.getElementById('m-icon').innerHTML=t.icon;
   document.getElementById('m-titulo').textContent='Editar '+t.label;
@@ -1297,6 +1332,7 @@ function abrirModalDirecto(m){
   }
   // Guardar número original en variable global protegida
   editNo = m.no;
+  editAnio = anioDe(m);
   document.getElementById('m-no').value=m.no;
   document.getElementById('m-no').className='no-field';
   document.getElementById('m-res-estado').className='res-chip';
@@ -1349,15 +1385,16 @@ function cerrarModal(){
   editIdx=null; editNo=null;
 }
 function editar(idx){ abrirModal(idx); }
-function editarPorNo(no){
+function editarPorNo(no, anio){
+  if(numeroEnOtroAnio(no,anio)) return;
   var datos=DB[tipoActual]||[];
-  var idx=datos.findIndex(function(d){return d.no===no;});
+  var idx=buscarIdx(no,anio);
   if(idx!==-1) abrirModalDirecto(datos[idx]);
   else alert('No se encontró registro N '+no);
 }
-function eliminarPorNo(no){
-  var datos=DB[tipoActual]||[];
-  var idx=datos.findIndex(function(d){return d.no===no;});
+function eliminarPorNo(no, anio){
+  if(numeroEnOtroAnio(no,anio)) return;
+  var idx=buscarIdx(no,anio);
   if(idx!==-1) eliminar(idx);
 }
 
@@ -1583,6 +1620,7 @@ function guardar(){
   // Capturar el modo ANTES de cerrar el modal (cerrarModal resetea editNo/editIdx)
   var esEdicion = (editNo!==null);
   var noEdicion = editNo;
+  var anioOrig = editAnio;
   var noVal;
   if(esEdicion){
     noVal=noEdicion;
@@ -1626,7 +1664,7 @@ function guardar(){
   } else {
     // Buscar el registro por su numero original (indice calculado en este momento)
     var idxLocal = -1;
-    for(var k=0;k<datos.length;k++){ if(datos[k].no===noEdicion){ idxLocal=k; break; } }
+    for(var k=0;k<datos.length;k++){ if(datos[k].no===noEdicion && anioDe(datos[k])===anioOrig){ idxLocal=k; break; } }
     var orig = idxLocal!==-1 ? datos[idxLocal] : null;
     var anioEdit = orig ? (orig.anio || anioActual) : anioActual;
     guardandoAhora = true;
@@ -1664,7 +1702,7 @@ function eliminarConfirmado(idx){
   var d=DB[tipoActual][idx];
   if(!d) return;
   showLoad('Eliminando...');
-  apiPost({accion:'eliminar',tipo:tipoActual,no:d.no},function(err,res){
+  apiPost({accion:'eliminar',tipo:tipoActual,no:d.no,anio:d.anio||String(ANIO_BASE)},function(err,res){
     if(!err&&res&&res.ok){
       DB[tipoActual].splice(idx,1); actualizarTabs(); poblarResp(); render();
       syncStatus('ok','Sincronizado'); toast('Registro N '+d.no+' eliminado','warn');
@@ -2242,7 +2280,7 @@ function abrirActividad(){
   resps.sort();
   selU.innerHTML='<option value="">Todos</option>';
   resps.forEach(function(r){ selU.innerHTML+='<option value="'+r+'">'+r+'</option>'; });
-  var anios=[]; var anioA=String(new Date().getFullYear());
+  var anios=[]; var anioA=String(ANIO_BASE);
   TIPOS.forEach(function(t){ (DB[t.id]||[]).forEach(function(d){ var a=d.anio||anioA; if(anios.indexOf(a)===-1) anios.push(a); }); });
   anios.sort().reverse();
   selA.innerHTML='<option value="">Todos</option>';
@@ -2260,7 +2298,7 @@ function renderActividad(){
   var filtU=document.getElementById('act-usuario').value;
   var filtA=document.getElementById('act-anio').value;
   var filtT=document.getElementById('act-tipo').value;
-  var anioA=String(new Date().getFullYear());
+  var anioA=String(ANIO_BASE);
   var mapa={};
   TIPOS.forEach(function(t){
     if(filtT && t.id!==filtT) return;
@@ -2346,7 +2384,6 @@ document.getElementById('modal-permisos').addEventListener('click',function(e){i
 document.getElementById('buscar').addEventListener('input', render);
 document.getElementById('filtro-resp').addEventListener('change', render);
 document.getElementById('filtro-dest').addEventListener('change', render);
-document.getElementById('filtro-anio').addEventListener('change', render);
 
 // Si cierran la pestana con un numero apartado, se intenta devolverlo de
 // inmediato; si no alcanza, el servidor lo libera solo por vencimiento.
