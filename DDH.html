@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Dirección de Desarrollo Humano</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
   :root {
     --primary: #003366;
@@ -436,7 +436,7 @@
 
 <script>
 // Los documentos, usuarios y claves los entrega el servidor: aqui no se escribe ninguno.
-const VERSION_APP = '2026.12.20-2';
+const VERSION_APP = '2026.12.28-1';
 const ROLES_EDIT = ['Administrador','Editor'];
 const ROLES_DEL  = ['Administrador'];
 const ROLES_LOG  = ['Administrador'];
@@ -583,17 +583,21 @@ function normalizarDoc(r) {
   // Fechas que vienen del Sheet como texto largo
   ['FECHA DE INGRESO','FECHA DE ENTREGA'].forEach(col => {
     const v = nr[col];
-    if(typeof v === 'string' && v.includes(' ') && v.length > 10) {
+    if(typeof v === 'string' && /^[A-Za-z]/.test(v) && v.includes(' ') && v.length > 10) {
       const d = new Date(v);
       if(!isNaN(d)) nr[col] = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
     }
   });
   return nr;
 }
+let cambios = 0;   // cambios confirmados: una lectura pedida antes de un cambio ya no sirve
 function loadData() {
+  const foto = cambios;
   setSyncStatus('⏳ Cargando desde servidor...', '#e67e22');
   const recibir = (resp) => {
+    if (!currentUser) return;
     if (!resp || !resp.ok || !Array.isArray(resp.data)) { fallar('Respuesta inválida del servidor'); return; }
+    if (guardando || foto !== cambios) { loadData(); return; }
     // Si esta computadora guardaba mas registros que el servidor, se conserva esa copia
     try {
       const prev = JSON.parse(localStorage.getItem('ddh_data') || '[]');
@@ -643,6 +647,7 @@ function guardarCambio(pedido, local, aplicar) {
       alert('⚠ No se guardó.\n\n' + err + '\n\nLo que escribió sigue en pantalla: puede intentar de nuevo.');
       return;
     }
+    cambios++;
     setSyncStatus('✅ Guardado · ' + new Date().toLocaleTimeString('es-HN'), '#27ae60');
     aplicar(r.doc ? normalizarDoc(r.doc) : local);
   });
@@ -732,28 +737,25 @@ function showPanel(id, tabEl) {
 }
 
 // ─── FILTROS ───
+const limpio = v => String(v||'').replace(/\s+/g,' ').trim();
+const clave = v => limpio(v).toUpperCase();   // 'Juan ', 'JUAN' y 'Juan' son la misma persona
 function populateResponsableFilter() {
   const sel = document.getElementById('filtResponsable');
-  const vals = [...new Set(datosVista().map(r=>String(r.RESPONSABLE||'').trim()).filter(v=>v))].sort();
+  const prev = clave(sel.value), nombres = {};
+  datosVista().forEach(r => { const k = clave(r.RESPONSABLE); if(k && !nombres[k]) nombres[k] = limpio(r.RESPONSABLE); });
+  const vals = Object.values(nombres).sort((a,b) => a.localeCompare(b,'es',{sensitivity:'base'}));
   sel.innerHTML = '<option value="">Todos los responsables</option>' +
     vals.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');
+  sel.value = nombres[prev] || '';
 }
 
 function toggleStatFilter(filter) {
   if(!filter) return;
   activeStatFilter = activeStatFilter === filter ? null : filter;
-  // Sync dropdown if it's an estado filter
-  const estadoSel = document.getElementById('filtEstado');
-  if(filter === '__ALTA__') {
-    // prioridad alta — clear estado filter when toggling alta
-    if(activeStatFilter) {
-      document.getElementById('filtPrioridad').value = 'ALTA';
-    } else {
-      document.getElementById('filtPrioridad').value = '';
-    }
-  } else {
-    estadoSel.value = activeStatFilter ? filter : '';
-  }
+  // Cada tarjeta reemplaza a la anterior: estado y prioridad no se mezclan
+  const alta = activeStatFilter === '__ALTA__';
+  document.getElementById('filtPrioridad').value = alta ? 'ALTA' : '';
+  document.getElementById('filtEstado').value = alta ? '' : (activeStatFilter || '');
   applyFilters();
 }
 
@@ -770,13 +772,13 @@ function applyFilters() {
   const q = document.getElementById('searchInput').value.toLowerCase();
   const est = document.getElementById('filtEstado').value.toUpperCase();
   const prio = document.getElementById('filtPrioridad').value.toUpperCase();
-  const resp = document.getElementById('filtResponsable').value.toUpperCase();
+  const resp = clave(document.getElementById('filtResponsable').value);
   filteredData = datosVista().filter(r => {
     if(q && !['ASUNTO','ORIGEN','NUMERO DE DOCUMENTO','RESPONSABLE','DESCRIPCIÓN','DESCRIPCIÓN.1','OBSERVACIONES','HOJA DE INSTRUCCIÓN','MEMORANDO','EXTERNO','Dirigido a:']
       .some(k=>String(r[k]||'').toLowerCase().includes(q))) return false;
     if(est && String(r.ESTADO||'').toUpperCase().replace(/\s+/g,' ').trim() !== est) return false;
     if(prio && String(r.PRIORIDAD||'').toUpperCase().trim() !== prio) return false;
-    if(resp && String(r.RESPONSABLE||'').toUpperCase() !== resp) return false;
+    if(resp && clave(r.RESPONSABLE) !== resp) return false;
     return true;
   });
   sortData();
@@ -791,26 +793,27 @@ function sortBy(col) {
 }
 function sortData() {
   filteredData.sort((a,b)=>{
-    const toSort = v => { const m=String(v||'').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); return m?`${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`:String(v||''); };
-    let va = toSort(a[sortCol]), vb = toSort(b[sortCol]);
-    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+    if(sortCol === 'idx') return sortAsc ? a._id - b._id : b._id - a._id;
+    const toSort = v => sortCol.startsWith('FECHA') ? toIsoDate(v) : limpio(v);
+    const orden = toSort(a[sortCol]).localeCompare(toSort(b[sortCol]), 'es', {numeric:true, sensitivity:'base'});
+    return sortAsc ? orden : -orden;
   });
 }
 
 // ─── RENDER TABLA ───
 function estadoBadge(e) {
-  const s = String(e||'').toUpperCase().trim();
+  const s = clave(e);
   if(s==='FINALIZADO') return `<span class="badge badge-fin">✔ Finalizado</span>`;
   if(s==='PENDIENTE') return `<span class="badge badge-pen">⏳ Pendiente</span>`;
   if(s==='ESPERANDO RESPUESTA') return `<span class="badge badge-esp">🔄 Esperando</span>`;
-  return `<span class="badge badge-vacio">${e||'—'}</span>`;
+  return `<span class="badge badge-vacio">${esc(e)||'—'}</span>`;
 }
 function prioBadge(p) {
   const s = String(p||'').toUpperCase().trim();
   if(s==='ALTA') return `<span class="badge badge-alta">🔴 ALTA</span>`;
   if(s==='MEDIA') return `<span class="badge badge-media">🟡 MEDIA</span>`;
   if(s==='BAJA') return `<span class="badge badge-baja">🟢 BAJA</span>`;
-  return `<span class="badge badge-vacio">${p||'—'}</span>`;
+  return `<span class="badge badge-vacio">${esc(p)||'—'}</span>`;
 }
 
 function renderTable() {
@@ -832,7 +835,7 @@ function renderTable() {
     if(canDel)  actions.push(`<button class="btn btn-danger btn-sm" onclick="delRow(${r._id})">🗑</button>`);
     return `<tr>
       <td>${num}</td>
-      <td style="white-space:nowrap">${fmtDate(r['FECHA DE INGRESO'])}</td>
+      <td style="white-space:nowrap">${esc(fmtDate(r['FECHA DE INGRESO']))}</td>
       <td class="td-origen"><span class="text-truncate" title="${esc(r.ORIGEN)}">${esc(r.ORIGEN)||'—'}</span></td>
       <td style="white-space:nowrap">${esc(r['NUMERO DE DOCUMENTO'])||'—'}</td>
       <td class="td-obs"><span class="text-truncate" title="${esc(r['Dirigido a:'])}">${esc(r['Dirigido a:'])||'—'}</span></td>
@@ -841,7 +844,7 @@ function renderTable() {
       <td style="white-space:nowrap">${esc(r.RESPONSABLE)||'—'}</td>
       <td>${prioBadge(r.PRIORIDAD)}</td>
       <td>${estadoBadge(r.ESTADO)}</td>
-      <td style="white-space:nowrap">${fmtDate(r['FECHA DE ENTREGA'])}</td>
+      <td style="white-space:nowrap">${esc(fmtDate(r['FECHA DE ENTREGA']))}</td>
       <td style="white-space:nowrap">${esc(r['HOJA DE INSTRUCCIÓN'])||'—'}</td>
       <td style="white-space:nowrap">${esc(r['MEMORANDO'])||'—'}</td>
       <td class="td-obs"><span class="text-truncate" title="${esc(r['DESCRIPCIÓN.1'])}">${esc(r['DESCRIPCIÓN.1'])||'—'}</span></td>
@@ -906,10 +909,12 @@ function updateStats() {
 // ─── PANEL ESTADÍSTICAS ───
 function buildStats() {
   const allData = datosVista(); // estadísticas solo del año que se está viendo
-  // Por responsable
+  // Por responsable (mismo nombre aunque cambien mayusculas o espacios)
+  const nombres = {};
+  const quien = r => { const k = clave(r.RESPONSABLE); if(!k) return 'Sin asignar'; return nombres[k] || (nombres[k] = limpio(r.RESPONSABLE)); };
   const byResp = {};
   allData.forEach(r=>{
-    const k=String(r.RESPONSABLE||'Sin asignar').trim()||'Sin asignar';
+    const k=quien(r);
     if(!byResp[k]) byResp[k]={total:0,fin:0,pen:0};
     byResp[k].total++;
     if(String(r.ESTADO||'').toUpperCase().includes('FINALIZ')) byResp[k].fin++;
@@ -917,13 +922,13 @@ function buildStats() {
   });
   document.getElementById('statsResp').innerHTML = Object.entries(byResp)
     .sort((a,b)=>b[1].total-a[1].total)
-    .map(([k,v])=>`<tr><td>${k}</td><td><b>${v.total}</b></td><td style="color:var(--success)">${v.fin}</td><td style="color:var(--pending)">${v.pen}</td></tr>`)
+    .map(([k,v])=>`<tr><td>${esc(k)}</td><td><b>${v.total}</b></td><td style="color:var(--success)">${v.fin}</td><td style="color:var(--pending)">${v.pen}</td></tr>`)
     .join('');
 
   // Por mes
   const byMes = {};
   allData.forEach(r=>{
-    const fv=String(r['FECHA DE INGRESO']||'');
+    const fv=fmtDate(r['FECHA DE INGRESO']);
     let m='Sin fecha';
     if(fv) {
       const dm=fv.match(/^\d{1,2}\/(\d{1,2})\/(\d{4})/);
@@ -935,7 +940,7 @@ function buildStats() {
   });
   document.getElementById('statsMes').innerHTML = Object.entries(byMes)
     .sort((a,b)=>a[0].localeCompare(b[0]))
-    .map(([k,v])=>`<tr><td>${k}</td><td><b>${v}</b></td></tr>`)
+    .map(([k,v])=>`<tr><td>${esc(k)}</td><td><b>${v}</b></td></tr>`)
     .join('');
 
   // Por prioridad
@@ -949,18 +954,18 @@ function buildStats() {
   });
   const tot=allData.length;
   document.getElementById('statsPrio').innerHTML = Object.entries(byPrio)
-    .map(([k,v])=>`<tr><td>${k}</td><td><b>${v}</b></td><td>${tot>0?((v/tot)*100).toFixed(1):'0'}%</td></tr>`)
+    .map(([k,v])=>`<tr><td>${esc(k)}</td><td><b>${v}</b></td><td>${tot>0?((v/tot)*100).toFixed(1):'0'}%</td></tr>`)
     .join('');
 
   // Pendientes por responsable
   const pend = {};
   allData.filter(r=>String(r.ESTADO||'').toUpperCase().includes('PENDIENTE')).forEach(r=>{
-    const k=String(r.RESPONSABLE||'Sin asignar').trim()||'Sin asignar';
+    const k=quien(r);
     pend[k]=(pend[k]||0)+1;
   });
   document.getElementById('statsPend').innerHTML = Object.entries(pend)
     .sort((a,b)=>b[1]-a[1])
-    .map(([k,v])=>`<tr><td>${k}</td><td><b style="color:var(--pending)">${v}</b></td></tr>`)
+    .map(([k,v])=>`<tr><td>${esc(k)}</td><td><b style="color:var(--pending)">${v}</b></td></tr>`)
     .join('');
 }
 
@@ -984,7 +989,7 @@ function viewRow(id) {
     fields.map(([k,label,full])=>`
       <div class="detail-item ${full||''}">
         <div class="detail-label">${label}</div>
-        <div class="detail-value">${dateFlds.has(k) ? fmtDate(r[k]) : (esc(r[k])||'—')}</div>
+        <div class="detail-value">${dateFlds.has(k) ? esc(fmtDate(r[k])) : (esc(r[k])||'—')}</div>
       </div>`).join('') + `</div>`;
   const canEdit = ROLES_EDIT.includes(currentUser.role);
   document.getElementById('modalActions').innerHTML =
@@ -1001,7 +1006,7 @@ function editRow(id) {
   document.getElementById('modalBody').innerHTML = buildForm(r);
   document.getElementById('modalActions').innerHTML = `
     <button class="btn btn-success" onclick="saveEdit(${id})">💾 Guardar</button>
-    <button class="btn btn-primary" onclick="closeModal()">Cancelar</button>`;
+    <button class="btn btn-primary" onclick="intentarCerrar()">Cancelar</button>`;
   openModal();
   formInicial = getFormValues();
 }
@@ -1009,10 +1014,10 @@ function editRow(id) {
 // ─── AGREGAR ───
 function openAdd() {
   document.getElementById('modalTitle').textContent = '➕ Nuevo Documento';
-  document.getElementById('modalBody').innerHTML = buildForm({'FECHA DE INGRESO': todayDMY()});
+  document.getElementById('modalBody').innerHTML = buildForm({'FECHA DE INGRESO': todayDMY(), 'ESTADO': 'PENDIENTE'});
   document.getElementById('modalActions').innerHTML = `
     <button class="btn btn-success" onclick="saveAdd()">💾 Guardar</button>
-    <button class="btn btn-primary" onclick="closeModal()">Cancelar</button>`;
+    <button class="btn btn-primary" onclick="intentarCerrar()">Cancelar</button>`;
   openModal();
 }
 
@@ -1022,7 +1027,9 @@ function fmtDate(val) {
   if(val === 0) return '—';
   val = (val===null||val===undefined) ? '' : String(val);
   if(!val || val==='NaT' || val==='nan' || val==='None') return '—';
-  if(/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(val)) return val;
+  // d/m/aaaa, d/m/aa y las mismas con hora detras
+  const c = val.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})(?=$|[ ,T])/);
+  if(c) return `${c[1]}/${c[2]}/${c[3].length===2 ? '20'+c[3] : c[3]}`;
   // YYYY-MM-DD format
   const m = val.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if(m) return `${parseInt(m[3])}/${parseInt(m[2])}/${m[1]}`;
@@ -1036,12 +1043,8 @@ function fmtDate(val) {
   return val;
 }
 function toIsoDate(val) {
-  val = (val===null||val===undefined) ? '' : String(val);
-  if(!val) return '';
-  if(/^\d{4}-\d{2}-\d{2}$/.test(val)) return val;
-  const m = val.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if(m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
-  return val.slice(0,10);
+  const m = fmtDate(val).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return m ? `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}` : '';
 }
 function inputToStore(val) {
   if(!val) return '';
@@ -1049,7 +1052,7 @@ function inputToStore(val) {
   if(m) return `${parseInt(m[3])}/${parseInt(m[2])}/${m[1]}`;
   return val;
 }
-function todayISO() { return new Date().toISOString().slice(0,10); }
+function todayISO() { return toIsoDate(todayDMY()); }   // fecha local, no la de Londres
 function todayDMY() { const d=new Date(); return `${d.getDate()}/${d.getMonth()+1}/${d.getFullYear()}`; }
 
 function buildForm(r) {
@@ -1065,13 +1068,18 @@ function buildForm(r) {
       <label>${label}</label>
       <input type="${type}" id="f_${k.replace(/[^a-zA-Z0-9]/g,'_')}" value="${esc(r[k]||'')}">
     </div>`;
-  const sel = (k,label,opts) => `
+  // El valor real siempre aparece en la lista, aunque este vacio o no sea uno de los normales
+  const sel = (k,label,opts) => {
+    const actual = clave(r[k]);
+    const lista = ['', ...opts, ...(actual && !opts.includes(actual) ? [actual] : [])];
+    return `
     <div class="form-group">
       <label>${label}</label>
       <select id="f_${k.replace(/[^a-zA-Z0-9]/g,'_')}">
-        ${opts.map(o=>`<option value="${o}" ${String(r[k]||'').toUpperCase().trim()===o?'selected':''}>${o}</option>`).join('')}
+        ${lista.map(o=>`<option value="${esc(o)}" ${actual===o?'selected':''}>${esc(o)||'— Sin definir —'}</option>`).join('')}
       </select>
     </div>`;
+  };
   const ta = (k,label) => `
     <div class="form-group full">
       <label>${label}</label>
@@ -1127,17 +1135,19 @@ function saveEdit(id) {
   const vals = getFormValues(), campos = {};
   // Solo lo que la persona cambió respecto a como se abrió el formulario
   Object.entries(vals).forEach(([k,v]) => { if(v !== formInicial[k]) campos[k] = v; });
+  if(!Object.keys(campos).length) { closeModal(); return; }   // no cambio nada
   guardarCambio({ action: 'editar', id, campos }, {...old, ...campos}, doc => {
     const idx = allData.findIndex(x=>String(x._id)===String(id));
     if(idx>=0) allData[idx] = doc;
     addLog('edit', `Editó registro ID ${id} · Campos: ${Object.keys(campos).join(', ')||'sin cambios'} · Doc: ${vals['NUMERO DE DOCUMENTO']}`);
-    closeModal(); applyFilters();
+    closeModal(); populateResponsableFilter(); applyFilters();
     alert('✅ Registro actualizado correctamente.' + avisoAnio(doc));
   });
 }
 
 function saveAdd() {
   const vals = getFormValues();
+  if(![vals['ASUNTO'], vals['ORIGEN'], vals['NUMERO DE DOCUMENTO']].some(limpio)) { alert('Escriba al menos el asunto, el origen o el número de documento.'); return; }
   if(!vals['FECHA DE INGRESO']) vals['FECHA DE INGRESO'] = todayDMY(); // sin fecha no se sabría el año
   const newId = Math.max(0, ...allData.map(r => parseInt(r._id) || 0)) + 1;
   guardarCambio({ action: 'agregar', doc: vals, opId: opActual }, {...vals, _id: newId, 'Unnamed: 15':''}, doc => {
@@ -1160,10 +1170,18 @@ function delRow(id) {
 }
 
 // ─── MODAL ───
-function openModal() { opActual = nuevoOpId(); document.getElementById('modalOverlay').classList.add('show'); }
+let modalFoto = '';
+function fotoModal() { return [...document.querySelectorAll('#modalBody input, #modalBody select, #modalBody textarea')].map(e => e.value).join('\u0001'); }
+function openModal() { opActual = nuevoOpId(); document.getElementById('modalOverlay').classList.add('show'); modalFoto = fotoModal(); }
+// Cerrar a mano: ni a medio guardar ni perdiendo lo escrito sin preguntar
+function intentarCerrar() {
+  if (guardando) return;
+  if (fotoModal() !== modalFoto && !confirm('Hay cambios sin guardar.\n\n¿Cerrar y perder lo que escribió?')) return;
+  closeModal();
+}
 function closeModal() { document.getElementById('modalOverlay').classList.remove('show'); }
 document.getElementById('modalOverlay').addEventListener('click', function(e){
-  if(e.target===this) closeModal();
+  if(e.target===this) intentarCerrar();
 });
 
 detectarServidor();
@@ -1216,10 +1234,10 @@ function clearLog() {
 function exportLog() {
   const log = getBitacora();
   const csv = 'Fecha,Usuario,Rol,Tipo,Descripción\n' +
-    log.map(l=>[l.ts,l.user,l.role,l.tipo,'"'+l.desc.replace(/"/g,'""')+'"'].join(',')).join('\n');
+    log.map(l=>[l.ts,l.user,l.role,l.tipo,l.desc].map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(',')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));
-  a.download = 'bitacora_ddh_' + new Date().toISOString().slice(0,10) + '.csv';
+  a.download = 'bitacora_ddh_' + todayISO() + '.csv';
   a.click();
 }
 
@@ -1234,7 +1252,10 @@ function cargarUsuarios() {
 }
 function saveUsers(users, listo) {
   if (!users[currentUser.key]) { alert('Todavía no se ha leído la lista de usuarios. Intente de nuevo en unos segundos.'); cargarUsuarios(); return; }
+  if (guardando) return;
+  guardando = true;
   llamar({ action: 'setUsers', users }, (err) => {
+    guardando = false;
     if (err) { alert('⚠ No se guardó.\n\n' + err); return; }
     if (servidorSeguro) Object.values(users).forEach(u => { u.pass = ''; });
     USUARIOS = users;
@@ -1263,7 +1284,7 @@ function openAddUser() {
   document.getElementById('modalBody').innerHTML = buildUserForm({}, '');
   document.getElementById('modalActions').innerHTML = `
     <button class="btn btn-success" onclick="saveNewUser()">💾 Guardar</button>
-    <button class="btn btn-primary" onclick="closeModal()">Cancelar</button>`;
+    <button class="btn btn-primary" onclick="intentarCerrar()">Cancelar</button>`;
   openModal();
 }
 
@@ -1275,7 +1296,7 @@ function openEditUser(key) {
   document.getElementById('modalBody').innerHTML = buildUserForm(u, key);
   document.getElementById('modalActions').innerHTML = `
     <button class="btn btn-success" onclick="saveEditUser('${key}')">💾 Guardar</button>
-    <button class="btn btn-primary" onclick="closeModal()">Cancelar</button>`;
+    <button class="btn btn-primary" onclick="intentarCerrar()">Cancelar</button>`;
   openModal();
 }
 
@@ -1296,7 +1317,7 @@ function buildUserForm(u, key) {
     </div>
     <div class="form-group">
       <label>Rol</label>
-      <select id="fu_role" class="role-select">
+      <select id="fu_role" class="role-select" ${key && key===currentUser.key ? 'disabled title="No puede cambiar su propio rol"' : ''}>
         ${roles.map(r=>`<option value="${r}" ${(u.role||'')===r?'selected':''}>${r}</option>`).join('')}
       </select>
     </div>
@@ -1322,7 +1343,7 @@ function saveNewUser() {
 function saveEditUser(key) {
   const name = document.getElementById('fu_name').value.trim();
   const pass = document.getElementById('fu_pass').value;
-  const role = document.getElementById('fu_role').value;
+  const role = key === currentUser.key ? currentUser.role : document.getElementById('fu_role').value;
   if(!name) { alert('El nombre es requerido.'); return; }
   const users = getUsers();
   users[key].name = name;
@@ -1350,6 +1371,8 @@ function exportToExcel() {
   // Usar los datos actualmente visibles (filtrados)
   const datos = Array.isArray(filteredData) ? filteredData : allData;
   if(datos.length === 0) { alert('No hay registros para exportar con los filtros actuales.'); return; }
+  if(typeof XLSX === 'undefined') { alert('No se pudo cargar el componente de Excel. Revise su conexión a internet y recargue la página.'); return; }
+  const fecha1 = v => { const f = fmtDate(v); return f === '—' ? '' : f; };
 
   const encabezados = [
     '#',
@@ -1372,7 +1395,7 @@ function exportToExcel() {
 
   const filas = datos.map((r, i) => [
     i + 1,
-    r['FECHA DE INGRESO'] || '',
+    fecha1(r['FECHA DE INGRESO']),
     r['ORIGEN'] || '',
     r['NUMERO DE DOCUMENTO'] || '',
     r['Dirigido a:'] || '',
@@ -1381,7 +1404,7 @@ function exportToExcel() {
     r['RESPONSABLE'] || '',
     r['PRIORIDAD'] || '',
     r['ESTADO'] || '',
-    r['FECHA DE ENTREGA'] || '',
+    fecha1(r['FECHA DE ENTREGA']),
     r['HOJA DE INSTRUCCIÓN'] || '',
     r['MEMORANDO'] || '',
     r['DESCRIPCIÓN.1'] || '',
@@ -1414,7 +1437,7 @@ function exportToExcel() {
   const libro = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(libro, hoja, 'Documentos DDH');
 
-  const fecha = new Date().toISOString().slice(0,10);
+  const fecha = todayISO();
   const totalFiltrado = datos.length !== datosVista().length ? `_filtrado${datos.length}` : '';
   XLSX.writeFile(libro, `Control_Documentos_DDH_${archivoAnio ? 'Archivo' + archivoAnio + '_' : ''}${fecha}${totalFiltrado}.xlsx`);
 
