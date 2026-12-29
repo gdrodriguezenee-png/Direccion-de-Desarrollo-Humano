@@ -104,7 +104,7 @@ td.asunto{max-width:300px;}
 .loading-box p{font-family:'Barlow Condensed',sans-serif;font-size:16px;font-weight:600;color:#0f5257;text-transform:uppercase;}
 .modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,20,50,.55);z-index:200;align-items:center;justify-content:center;}
 .modal-overlay.show{display:flex;}
-.modal{background:#fff;border-radius:12px;padding:28px 32px;width:540px;max-width:95vw;box-shadow:0 8px 40px rgba(0,0,0,.3);}
+.modal{background:#fff;border-radius:12px;padding:28px 32px;width:540px;max-width:95vw;max-height:95vh;overflow-y:auto;box-shadow:0 8px 40px rgba(0,0,0,.3);}
 .modal-hdr{display:flex;align-items:center;gap:12px;margin-bottom:20px;padding-bottom:14px;border-bottom:2px solid #d5e3e1;}
 .modal-hdr .mi{font-size:24px;}.modal-hdr h2{font-family:'Barlow Condensed',sans-serif;font-size:20px;font-weight:700;text-transform:uppercase;color:#0f5257;}
 .campo{margin-bottom:14px;}
@@ -494,7 +494,7 @@ function hojaDe(t){ return PREFIJO_HOJA + t; }
 /* Version de ESTE archivo. Se muestra abajo a la derecha, junto a los
    contadores. Sirve para saber de un vistazo si el navegador esta usando
    la copia nueva o una vieja que quedo en cache. */
-var VERSION_APP = '2026.12.20-9';
+var VERSION_APP = '2026.12.28-2';
 
 function appConfigurada(){
   if(!SCRIPT_URL || SCRIPT_URL.indexOf('PEGAR_AQUI') !== -1) return false;
@@ -596,9 +596,34 @@ var RES_LS_KEY        = 'cap_reservas_locales'; // reservas tomadas por ESTE nav
 
 function showLoad(txt){ document.getElementById('load-txt').textContent = txt||'Procesando...'; document.getElementById('loading').classList.add('show'); }
 function hideLoad(){ document.getElementById('loading').classList.remove('show'); }
-function toast(msg, tipo){ var t=document.getElementById('toast'); t.textContent=msg; t.className='toast '+(tipo||'success')+' show'; setTimeout(function(){ t.classList.remove('show'); },3000); }
+function toast(msg, tipo){ var t=document.getElementById('toast'); t.textContent=msg; t.className='toast '+(tipo||'success')+' show'; clearTimeout(toast.t); toast.t=setTimeout(function(){ t.classList.remove('show'); },3000); }
 function syncStatus(e,txt){ document.getElementById('sync-dot').className='sync-dot s-'+e; document.getElementById('sync-txt').textContent=txt; }
 function getTipo(id){ for(var i=0;i<TIPOS.length;i++){if(TIPOS[i].id===id)return TIPOS[i];}return TIPOS[0]; }
+
+/* Todo texto escrito por una persona pasa por aqui antes de ir a la pagina */
+function esc(s){ return String(s===null||s===undefined?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+/* dd/mm/aa -> aammdd, para comparar fechas de verdad. Puede traer hora detras */
+function claveFecha(f){
+  var m=String(f||'').match(/^(\d{1,2})\/(\d{1,2})\/(?:20)?(\d{2})(?=$|[ ,])/);
+  return m ? m[3]+('0'+m[2]).slice(-2)+('0'+m[1]).slice(-2) : '';
+}
+function fechaValida(f){
+  var m=String(f||'').match(/^(\d{1,2})\/(\d{1,2})\/(?:20)?(\d{2})$/);
+  if(!m) return false;
+  var d=new Date(2000+Number(m[3]), Number(m[2])-1, Number(m[1]));
+  return d.getMonth()===Number(m[2])-1 && d.getDate()===Number(m[1]);
+}
+/* Fecha y hora locales; sin hora cuando la celda solo trae la fecha */
+function fechaHora(v){
+  var s=String(v||''), d=/^\d{4}-\d\d-\d\dT/.test(s) ? new Date(s) : null;
+  if(!d || isNaN(d)) return s;
+  var dos=function(n){ return ('0'+n).slice(-2); };
+  var f=dos(d.getDate())+'/'+dos(d.getMonth()+1)+'/'+String(d.getFullYear()).slice(2);
+  return (d.getHours()||d.getMinutes()) ? f+' '+dos(d.getHours())+':'+dos(d.getMinutes()) : f;
+}
+var cambios = 0;   // sube con cada cambio confirmado: una lectura pedida antes ya no sirve
+var sesionN = 0;   // sube al entrar y al salir: lo que llega de otra sesion se descarta
+var LEIDAS  = {};  // secciones ya leidas del servidor en esta sesion
 
 function rebuildLoginSelect(){
   var sel = document.getElementById('l-usuario');
@@ -639,7 +664,7 @@ function enviar(body, cb){
 function sesionVencida(txt){
   TOKEN = null;
   sesionPausada = usuarioActual ? usuarioActual.id : null;
-  hideLoad();
+  hideLoad(); cerrarConfirmar(false);
   var ls=document.getElementById('login-screen');
   ls.classList.add('encima'); ls.style.display='flex';
   document.getElementById('l-pass').value='';
@@ -742,7 +767,7 @@ function cargarNombres(cb){
   });
 }
 
-function guardarUsuariosEnSheets(propia){
+function guardarUsuariosEnSheets(propia, aviso){   // aviso: solo se muestra cuando el servidor confirma
   var filas = [];
   for(var i=0; i<USUARIOS.length; i++){
     var u=USUARIOS[i];
@@ -752,6 +777,7 @@ function guardarUsuariosEnSheets(propia){
   apiPost({accion:'reescribir', tipo:'Usuarios', filas:filas}, function(err,res){
     if(!err&&res&&res.ok){
       syncStatus('ok','Sincronizado');
+      if(aviso) toast(aviso);
       if(servidorSeguro){
         for(var k=0;k<USUARIOS.length;k++) USUARIOS[k].pass='';
         if(propia) sesionVencida('Cambio su contrasena. Ingrese con la nueva.');
@@ -829,6 +855,7 @@ function doLogin(){
     var misma = sesionPausada && sesionPausada===u.id;
     sesionPausada=null;
     document.getElementById('login-screen').classList.remove('encima');
+    sesionN++;
     if(misma){          // la misma persona vuelve: sigue exactamente donde estaba
       usuarioActual=u;
       document.getElementById('login-screen').style.display='none';
@@ -872,7 +899,7 @@ function intentarSalir(){
     : 'Para volver a entrar tendras que elegir tu nombre y escribir tu contrasena.';
   confirmar({
     icono:'&#128682;', titulo:'Cerrar sesion',
-    mensaje:'Vas a cerrar tu sesion'+(usuarioActual?', <b>'+usuarioActual.nombre+'</b>':'')+'.',
+    mensaje:'Vas a cerrar tu sesion'+(usuarioActual?', <b>'+esc(usuarioActual.nombre)+'</b>':'')+'.',
     nota:nota, notaSuave:!COLA.length,
     textoSi:'Si, cerrar', textoNo:'No, quedarme',
     claseSi: COLA.length ? 'btn-danger' : 'btn-primary'
@@ -887,15 +914,19 @@ function limpiarPantalla(){
   for(var i=0;i<m.length;i++) m[i].classList.remove('show');
   cerrarModal();
   for(var j=0;j<TIPOS.length;j++) DB[TIPOS[j].id]=[];
-  BITACORA=[];
+  BITACORA=[]; LEIDAS={};
+  // El respaldo es solo del administrador: vuelve a salir si el que entra lo es
+  ['dbs-resp-pill','dbs-resp-aviso'].forEach(function(id){ var e=document.getElementById(id); if(e) e.parentNode.removeChild(e); });
 }
 function doLogout(){
   clearInterval(colaTimer);
+  sesionN++;
   TOKEN=null; sesionPausada=null;
   limpiarPantalla();
   clearInterval(reloadTimer);
   clearInterval(resPollTimer);
   usuarioActual=null;
+  render();   // no dejar los datos en pantalla detras de la entrada
   document.getElementById('app').style.display='none';
   var ls=document.getElementById('login-screen');
   ls.classList.remove('hidden');
@@ -911,7 +942,14 @@ function doLogout(){
    devuelve de inmediato en vez de quedar apartado hasta que venza. */
 // Ya no hay numeros que devolver. Lo pendiente queda guardado en el
 // equipo y se reenvia solo la proxima vez que se abra el sistema.
-function avisarSalidaBrusca(){ colaGuardar(); }
+// Si se estaba enviando uno, se suelta para que otra pestaña (o esta misma
+// despues de un F5) lo siga sin esperar.
+function avisarSalidaBrusca(){
+  colaCargar();
+  COLA.slice().forEach(function(it){
+    if(it.envia && it.envia.pestana===PESTANA){ delete it.envia; colaGuardar(it); }
+  });
+}
 window.addEventListener('pagehide', avisarSalidaBrusca);
 
 // Al volver a la pestaña, refrescar de una vez en lugar de esperar el ciclo
@@ -990,10 +1028,13 @@ function cambiarTab(tipo, sinRecarga){
 
 // Recarga un solo tipo de documento (mucho mas rapido que cargarDatos)
 function cargarTipo(tipo, cb){
+  var foto=cambios, sesion=sesionN;
   syncStatus('load','Sincronizando...');
   apiGet(tipo,function(err,rows){
-    if(!err&&Array.isArray(rows)&&!guardandoAhora){
-      DB[tipo]=filtrarFilas(rows, tipo);
+    if(sesion!==sesionN) return;
+    if(foto!==cambios){ cargarTipo(tipo, cb); return; }   // lectura vieja
+    if(!err&&Array.isArray(rows)){
+      DB[tipo]=filtrarFilas(rows, tipo); LEIDAS[tipo]=true;
       syncStatus('ok','Sincronizado');
     } else if(err){
       syncStatus('err','Sin conexion');
@@ -1076,53 +1117,66 @@ function filtrarFilas(rows, tipo){
   }).map(tipo==='Cirugia'?filaAObjCirug:filaAObj);
 }
 
-function cargarDatos(silencioso){
+// cb(true) si se leyo todo, cb(false) si fallo
+function cargarDatos(silencioso, cb){
   if(cargandoAhora){ return; } // evitar recargas solapadas
   cargandoAhora = true;
+  var foto=cambios, sesion=sesionN;
   if(!silencioso) showLoad('Cargando datos...');
   syncStatus('load','Sincronizando...');
   // Intentar leerTodo (1 sola peticion para los 6 tipos)
   apiGetTodo(function(err, data){
+    if(sesion!==sesionN) return;
+    if(foto!==cambios){      // se guardo algo mientras se leia: esta lectura es vieja
+      cargandoAhora = false; cargarDatos(silencioso, cb); return;
+    }
     if(!err && data && !data.error && typeof data==='object' && !Array.isArray(data)){
-      if(!guardandoAhora){
-        for(var i=0;i<TIPOS.length;i++){
-          var tid=TIPOS[i].id;
-          if(Array.isArray(data[tid])) DB[tid]=filtrarFilas(data[tid], tid);
-        }
+      for(var i=0;i<TIPOS.length;i++){
+        var tid=TIPOS[i].id;
+        if(Array.isArray(data[tid])){ DB[tid]=filtrarFilas(data[tid], tid); LEIDAS[tid]=true; }
       }
       cargandoAhora = false;
       syncStatus('ok','Sincronizado');
       actualizarTabs(); poblarResp(); render();
       if(!silencioso) hideLoad();
+      if(cb) cb(true);
     } else {
       // Respaldo: metodo anterior de 6 peticiones (por si el Apps Script
       // desplegado aun no tiene la accion leerTodo)
-      cargarDatosIndividual(silencioso);
+      cargarDatosIndividual(silencioso, cb);
     }
   });
 }
 
-function cargarDatosIndividual(silencioso){
-  var pending=TIPOS.length, errs=0;
-  for(var i=0;i<TIPOS.length;i++){
+function cargarDatosIndividual(silencioso, cb){
+  var mias=tiposPermitidos(), pending=mias.length, errs=0, foto=cambios, sesion=sesionN;
+  for(var i=0;i<mias.length;i++){
     (function(t){
       apiGet(t.id,function(err,rows){
-        if(!err&&Array.isArray(rows)&&!guardandoAhora){
-          DB[t.id]=filtrarFilas(rows, t.id);
-        } else if(err) errs++;
+        if(sesion!==sesionN) return;
+        if(!err&&Array.isArray(rows)){
+          if(foto===cambios){ DB[t.id]=filtrarFilas(rows, t.id); LEIDAS[t.id]=true; }
+        } else errs++;
         pending--;
         if(pending===0){
           cargandoAhora = false;
+          if(foto!==cambios){ cargarDatos(silencioso, cb); return; }
           syncStatus(errs===0?'ok':'err',errs===0?'Sincronizado':'Sin conexion');
           actualizarTabs(); poblarResp(); render();
           if(!silencioso) hideLoad();
+          if(cb) cb(errs===0);
         }
       });
-    })(TIPOS[i]);
+    })(mias[i]);
   }
 }
 
-function recargar(){ cargarDatos(false); toast('Datos actualizados'); }
+function recargar(){
+  if(cargandoAhora){ toast('Ya se esta actualizando...','warn'); return; }
+  cargarDatos(false, function(ok){
+    if(ok) toast('Datos actualizados'); else toast('No se pudo actualizar: sin conexion','error');
+  });
+}
 
 /* ============================================================
    CONFIRMACION PARA ACCIONES DESTRUCTIVAS
@@ -1170,7 +1224,7 @@ function descartarPendiente(opId){
   if(!it) return;
   confirmar({
     icono:'&#128465;', titulo:'Descartar pendiente',
-    mensaje:'Vas a descartar el registro para <b>'+(it.remite||'(sin destinatario)')+'</b>, que todavia no se ha enviado.',
+    mensaje:'Vas a descartar el registro para <b>'+esc(it.remite||'(sin destinatario)')+'</b>, que todavia no se ha enviado.',
     nota:'Se pierde lo que se escribio y no queda ningun numero usado. Si ya se habia escrito en la hoja, seguira ahi.',
     textoSi:'Si, descartar', textoNo:'No, dejarlo'
   }, function(){ quitarDeCola(opId); render(); pintarReservas(); toast('Pendiente descartado'); });
@@ -1193,8 +1247,9 @@ function poblarResp(){
   var sel=document.getElementById('filtro-resp');
   var prev=sel.value;
   sel.innerHTML='<option value="">Todos</option>';
-  for(var j=0;j<resps.length;j++) sel.innerHTML+='<option value="'+resps[j]+'">'+resps[j]+'</option>';
+  for(var j=0;j<resps.length;j++) sel.innerHTML+='<option value="'+esc(resps[j])+'">'+esc(resps[j])+'</option>';
   sel.value=prev;
+  if(sel.value!==prev) sel.value='';
   poblarDestinatarios();
 }
 
@@ -1213,7 +1268,7 @@ function poblarDestinatarios(){
   var prev=sel.value;
   sel.innerHTML='<option value="">Todos</option>';
   for(var j=0;j<dests.length;j++){
-    var t=dests[j].replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    var t=esc(dests[j]);
     sel.innerHTML+='<option value="'+t+'">'+t+'</option>';
   }
   sel.value=prev;
@@ -1248,6 +1303,7 @@ function render(){
     filtrados.sort(function(a,b){
       var va=a[sortCol],vb=b[sortCol];
       if(sortCol==='no') return sortAsc?va-vb:vb-va;
+      if(sortCol==='fecha'||sortCol==='fact'){ var c=claveFecha(va).localeCompare(claveFecha(vb)); return sortAsc?c:-c; }
       return sortAsc?String(va||'').localeCompare(String(vb||''),'es'):String(vb||'').localeCompare(String(va||''),'es');
     });
   } else {
@@ -1271,10 +1327,10 @@ function render(){
       if(_dup) tr.classList.add('duplicada');
       var html='<td class="num">'+d.no+(_dup?' <span class="dup-badge" title="Hay mas de un registro con este numero">REPETIDO</span>':'')+'</td>';
       if(esCirug){
-        html+='<td>'+(d.remite||'')+'</td><td>'+(d.clave||'')+'</td><td>'+(d.centro||'')+'</td><td class="fecha">'+(d.fecha||'')+'</td><td>'+(d.hospital||'')+'</td><td style="text-align:right;font-weight:600">'+(d.monto?formatMonto(d.monto):'')+'</td><td class="asunto">'+(d.diagnostico||'')+'</td>';
+        html+='<td>'+esc(d.remite)+'</td><td>'+esc(d.clave)+'</td><td>'+esc(d.centro)+'</td><td class="fecha">'+esc(d.fecha)+'</td><td>'+esc(d.hospital)+'</td><td style="text-align:right;font-weight:600">'+(d.monto?esc(formatMonto(d.monto)):'')+'</td><td class="asunto">'+esc(d.diagnostico)+'</td>';
       } else {
-        html+='<td style="font-weight:500">'+(d.remite||'')+'</td><td class="realizado">'+(d.resp||'')+'</td><td class="fecha">'+(d.fecha||'')+'</td><td class="asunto">'+(d.asunto||'')+'</td>';
-        if(esHoja) html+='<td class="fecha">'+(d.fact||'')+'</td>';
+        html+='<td style="font-weight:500">'+esc(d.remite)+'</td><td class="realizado">'+esc(d.resp)+'</td><td class="fecha">'+esc(d.fecha)+'</td><td class="asunto">'+esc(d.asunto)+'</td>';
+        if(esHoja) html+='<td class="fecha">'+esc(d.fact)+'</td>';
       }
       html+='<td style="white-space:nowrap">'+btnE+btnD+'</td>';
       tr.innerHTML=html;
@@ -1294,15 +1350,15 @@ function render(){
       var medio;
       if(!enLinea()){
         medio='<span class="res-badge">PENDIENTE</span> &nbsp;Sin conexion — <b>'+
-              (it.remite||'(sin destinatario)')+'</b> se enviara solo al volver la señal';
+              esc(it.remite||'(sin destinatario)')+'</b> se enviara solo al volver la señal';
       } else if(it.intentos>0){
-        medio='<span class="res-badge">PENDIENTE</span> &nbsp;<b>'+(it.remite||'(sin destinatario)')+
-              '</b> — reintentando'+(espera?' en '+espera:'')+' (intento '+it.intentos+')';
+        medio='<span class="res-badge">PENDIENTE</span> &nbsp;<b>'+esc(it.remite||'(sin destinatario)')+
+              '</b> — reintentando'+(espera?' en '+espera:'')+' (intento '+it.intentos+')'+(it.ultimoError?'<br><small>Motivo: '+esc(it.ultimoError)+'</small>':'');
       } else {
         medio='<span class="res-badge">PENDIENTE</span> &nbsp;Enviando <b>'+
-              (it.remite||'(sin destinatario)')+'</b>... el N se asigna al confirmar';
+              esc(it.remite||'(sin destinatario)')+'</b>... el N se asigna al confirmar';
       }
-      var acc='<button class="btn btn-danger btn-sm" onclick="descartarPendiente(\''+it.opId+'\')">Descartar</button>';
+      var acc='<button class="btn btn-danger btn-sm" onclick="descartarPendiente(\''+esc(it.opId)+'\')">Descartar</button>';
       trR.innerHTML='<td class="num">—</td><td colspan="'+(cols-2)+'">'+medio+'</td><td style="white-space:nowrap">'+acc+'</td>';
       tbody.insertBefore(trR, tbody.firstChild);
     }
@@ -1391,9 +1447,7 @@ function abrirModal(idx){
         'Hay un registro con un numero disparatado (casi siempre una fecha que entro '+
         'por error en la columna del N). Busca en la seccion el numero mas alto y borralo, '+
         'o quita esa fila en el Google Sheets. Mientras tanto, lo que guardes seguira ese numero.';
-      return;
-    }
-    chip.innerHTML = '&#128221; El numero se asigna al guardar (sera aprox. el <b>N ' + aprox +
+    } else chip.innerHTML = '&#128221; El numero se asigna al guardar (sera aprox. el <b>N ' + aprox +
                      '</b>). Nadie mas puede quedarse con el tuyo.';
     syncStatus('ok', enLinea() ? 'Listo' : 'Sin conexion — se enviara al volver');
   }
@@ -1485,15 +1539,21 @@ function cerrarModal(){
   editIdx=null; editNo=null;
 }
 function editar(idx){ abrirModal(idx); }
+/* El servidor busca por numero y anio: con un N repetido se tocaria el documento equivocado */
+function repetido(no, anio){
+  var n=(DB[tipoActual]||[]).filter(function(d){ return d.no===no && anioDe(d)===anio; }).length;
+  if(n>1) toast('Este N esta repetido. Para no tocar el equivocado, corrija el numero en el Google Sheets.','warn');
+  return n>1;
+}
 function editarPorNo(no, anio){
-  if(numeroEnOtroAnio(no,anio)) return;
+  if(numeroEnOtroAnio(no,anio) || repetido(no,anio)) return;
   var datos=DB[tipoActual]||[];
   var idx=buscarIdx(no,anio);
   if(idx!==-1) abrirModalDirecto(datos[idx]);
   else alert('No se encontró registro N '+no);
 }
 function eliminarPorNo(no, anio){
-  if(numeroEnOtroAnio(no,anio)) return;
+  if(numeroEnOtroAnio(no,anio) || repetido(no,anio)) return;
   var idx=buscarIdx(no,anio);
   if(idx!==-1) eliminar(idx);
 }
@@ -1555,13 +1615,35 @@ function verificarBackend(cb){
   });
 }
 
+/* La lista guardada en el equipo es de TODAS las pestañas abiertas. Nunca se
+   escribe completa desde la memoria: se lee, se cambia un solo registro y se
+   guarda. Asi una pestaña no borra lo que anoto otra. */
+var PESTANA = idUnico();      // identifica a esta pestaña
+var colaSoloMemoria = false;  // el navegador no dejo guardar: se trabaja sin copia en el equipo
 function colaCargar(){
+  if(colaSoloMemoria) return;
   try{ var v=JSON.parse(localStorage.getItem(COLA_KEY)||'[]'); COLA=Array.isArray(v)?v:[]; }
-  catch(e){ COLA=[]; }
+  catch(e){}                  // no se pudo leer: se sigue con lo que hay en memoria
 }
-function colaGuardar(){
-  try{ localStorage.setItem(COLA_KEY, JSON.stringify(COLA)); }catch(e){}
+function colaEscribir(){
+  try{ localStorage.setItem(COLA_KEY, JSON.stringify(COLA)); }
+  catch(e){ colaSoloMemoria=true; }
 }
+/* Guarda los cambios de un registro que ya estaba. Si otra pestaña lo quito, no revive */
+function colaGuardar(it){
+  colaCargar();
+  for(var i=0;i<COLA.length;i++) if(COLA[i].opId===it.opId) COLA[i]=it;
+  colaEscribir();
+}
+/* Otra pestaña cambio la lista */
+window.addEventListener('storage', function(e){
+  if(e.key!==COLA_KEY && e.key!==null) return;
+  var antes=COLA.length;
+  colaCargar();
+  if(!usuarioActual) return;
+  render();
+  if(COLA.length<antes) cargarDatos(true);   // alla se envio: se trae ya guardado
+});
 
 // Numero de referencia que se muestra al abrir la ventana.
 // Es solo informativo: el definitivo lo pone el servidor.
@@ -1587,15 +1669,17 @@ function encolarNuevo(p){
   p.intentos= 0;
   p.desde   = Date.now();
   p.proximo = 0;
+  colaCargar();
   COLA.push(p);
-  colaGuardar();
+  colaEscribir();
   render(); pintarReservas();
   procesarCola(true);
 }
 
 function quitarDeCola(opId){
+  colaCargar();
   for(var i=COLA.length-1;i>=0;i--) if(COLA[i].opId===opId) COLA.splice(i,1);
-  colaGuardar();
+  colaEscribir();
 }
 
 var colaDesde = 0;   // cuando arranco el envio en curso
@@ -1617,6 +1701,7 @@ function vigilarCola(){
 function procesarCola(inmediato){
   vigilarCola();
   if(colaEnviando) return;
+  colaCargar();
   if(!COLA.length){ if(!guardandoAhora) syncStatus('ok','Sincronizado'); return; }
 
   var it = null;
@@ -1624,6 +1709,7 @@ function procesarCola(inmediato){
   if(servidorSeguro && !TOKEN) return;      // espera a que se ingrese de nuevo
   for(var i=0;i<COLA.length;i++){
     if(permit.indexOf(COLA[i].tipo)===-1) continue;   // de una seccion que esta persona no maneja
+    if(COLA[i].envia && COLA[i].envia.pestana!==PESTANA && COLA[i].envia.hasta>Date.now()) continue;   // lo esta enviando otra pestaña
     if(!COLA[i].proximo || COLA[i].proximo<=Date.now()){ it=COLA[i]; break; }
   }
   if(!it) return;
@@ -1642,6 +1728,8 @@ function procesarCola(inmediato){
 
   colaEnviando = true;
   colaDesde    = Date.now();
+  it.envia = {pestana:PESTANA, hasta:Date.now()+40000};
+  colaGuardar(it);
   guardandoAhora = true;
   syncStatus('load','Enviando '+COLA.length+' pendiente'+(COLA.length>1?'s':'')+'...');
 
@@ -1655,9 +1743,11 @@ function procesarCola(inmediato){
 
   apiPost(post, function(err,res){
     colaEnviando = false;
+    delete it.envia;
 
     if(!err && res && res.ok && res.no){
       quitarDeCola(it.opId);
+      cambios++;
       DB[it.tipo] = DB[it.tipo] || [];
       DB[it.tipo].push({no:Number(res.no), remite:it.remite, resp:it.resp, fecha:it.fecha,
                         asunto:it.asunto, fact:it.fact, clave:it.clave, centro:it.centro,
@@ -1668,10 +1758,17 @@ function procesarCola(inmediato){
       toast(res.duplicado ? 'Ya estaba guardado como N '+res.no+' — no se duplico'
                           : 'Registro N '+res.no+' guardado');
       registrarBitacora('Agrego', getTipo(it.tipo).label, res.no, 'Nuevo registro');
-      if(COLA.length){ procesarCola(true); }
-      else {
+      /* Si lo que queda no se puede enviar todavia (rechazado o en espera), no se
+         deja la app marcada como ocupada: congelaria la actualizacion de datos. */
+      guardandoAhora=false;
+      if(COLA.length) procesarCola(true);
+      if(colaEnviando) return;
+      if(COLA.length){
+        syncStatus('err', COLA.length+' pendiente'+(COLA.length>1?'s':'')+' de enviar');
+        cargarTipo(it.tipo);
+      } else {
         syncStatus('ok','Sincronizado');
-        setTimeout(function(){ guardandoAhora=false; cargarTipo(it.tipo); }, 1200);
+        setTimeout(function(){ if(usuarioActual) cargarTipo(it.tipo); }, 1200);
       }
       return;
     }
@@ -1680,7 +1777,7 @@ function procesarCola(inmediato){
       // Contesto bien pero no asigno numero: es el script viejo.
       // Se detiene la cola en vez de reintentar y seguir ensuciando la hoja.
       BACKEND_OK=false;
-      it.intentos++; it.proximo = Date.now()+60000; colaGuardar();
+      it.intentos++; it.proximo = Date.now()+60000; colaGuardar(it);
       hideLoad(); guardandoAhora=false; render();
       syncStatus('err','Falta actualizar el Apps Script');
       toast('El servidor no asigno numero: falta publicar la nueva version del Apps Script.','error');
@@ -1689,7 +1786,7 @@ function procesarCola(inmediato){
 
     if(!err && res && res.ok===false){
       // El servidor lo rechazo: queda en la lista para reintentar o descartar, no se borra lo escrito
-      it.intentos++; it.proximo = Date.now()+60000; it.ultimoError = String(res.error||''); colaGuardar();
+      it.intentos++; it.proximo = Date.now()+60000; it.ultimoError = String(res.error||''); colaGuardar(it);
       hideLoad(); guardandoAhora=false; render();
       syncStatus('err','Rechazado por el servidor');
       toast('No se guardo todavia: '+(res.error||'motivo desconocido')+'. Queda pendiente.','error');
@@ -1703,7 +1800,7 @@ function procesarCola(inmediato){
     var esperas=[3000,6000,12000,25000,45000,60000];
     it.proximo = Date.now() + esperas[Math.min(it.intentos-1, esperas.length-1)];
     it.ultimoError = String((err&&err.message)||'sin respuesta');
-    colaGuardar();
+    colaGuardar(it);
     hideLoad(); guardandoAhora=false; render();
     syncStatus('err', (enLinea()?'Reintentando':'Sin conexion')+' — '+COLA.length+' pendiente'+(COLA.length>1?'s':''));
   });
@@ -1732,7 +1829,7 @@ function guardar(){
     noVal=0;   // lo asigna el servidor al guardar
   }
   var esCirug=(tipoActual==='Cirugia');
-  var anioActual=String(new Date().getFullYear());
+  var anioActual=String(anioEnCurso());
   var remite,resp,fecha,asunto,fact,clave,centro,hospital,monto,diagnostico;
   if(esCirug){
     remite=document.getElementById('m-cir-remite').value.trim();
@@ -1753,6 +1850,10 @@ function guardar(){
     clave=''; centro=''; hospital=''; monto=''; diagnostico='';
     if(!remite||!resp){toast('Complete destinatario y responsable','warn');return;}
   }
+  // Una fecha vieja mal escrita no impide corregir el resto del registro
+  if(!(esEdicion && modalSnapshot.split('|')[0]===fecha) && !fechaValida(fecha)){
+    toast(fecha?'La fecha no es valida. Escribala como dia/mes/anio: 05/03/26':'Ingrese la fecha','warn'); return;
+  }
   if(esEdicion && !noVal){toast('Error en el N de registro','error');return;}
   if(!esEdicion) cerrarModal();   // al editar se cierra hasta que el servidor confirme
   var datos=DB[tipoActual];
@@ -1772,16 +1873,18 @@ function guardar(){
     var anioEdit = (orig && orig.anio) || String(anioOrig);
     guardandoAhora = true;
     showLoad('Actualizando...');
-    var esCirugEdit=(tipoActual==='Cirugia');
+    var esCirugEdit=(tipoActual==='Cirugia'), tipoEdit=tipoActual;
     var editData={accion:'editar',tipo:tipoActual,no_original:noEdicion,no:noEdicion,remite:remite,resp:resp,fecha:fecha,asunto:asunto,fact:fact,clave:clave,centro:centro,hospital:hospital,monto:monto,diagnostico:diagnostico,anio:anioEdit};
     if(esCirugEdit) editData.cols=[noVal,remite,clave,centro,fecha,hospital,monto,diagnostico];
     apiPost(editData,function(err,res){
       guardandoAhora = false;
       if(!err&&res&&res.ok){
         var nuevoObj={no:noVal,remite:remite,resp:resp,fecha:fecha,asunto:asunto,fact:fact,clave:clave,centro:centro,hospital:hospital,monto:monto,diagnostico:diagnostico,anio:anioEdit,nueva:false};
-        if(idxLocal!==-1) datos[idxLocal]=nuevoObj; else datos.push(nuevoObj);
+        cambios++;
+        var lista=DB[tipoEdit], pos=lista.findIndex(function(x){ return x.no===noEdicion && anioDe(x)===anioOrig; });   // la lista pudo refrescarse
+        if(pos!==-1) lista[pos]=nuevoObj; else lista.push(nuevoObj);
         cerrarModal(); poblarResp(); render(); syncStatus('ok','Sincronizado'); toast('Registro N '+noVal+' actualizado');
-        registrarBitacora('Edito', getTipo(tipoActual).label, noVal, 'Registro modificado');
+        registrarBitacora('Edito', getTipo(tipoEdit).label, noVal, 'Registro modificado');
       } else { toast('No se guardo: '+((res&&res.error)||'sin conexion')+'. Intente de nuevo.','error'); syncStatus('err','Error al actualizar'); }
       hideLoad();
     });
@@ -1789,27 +1892,26 @@ function guardar(){
 }
 
 function eliminar(idx){
-  var d=DB[tipoActual][idx];
-  var t=getTipo(tipoActual);
+  var tipo=tipoActual, d=DB[tipo][idx];   // se guarda el documento, no su posicion: la lista se refresca sola
+  var t=getTipo(tipo);
   confirmar({
     icono:'&#128465;', titulo:'Borrar registro',
     mensaje:'Vas a borrar el <b>N '+d.no+'</b> de '+t.label+
-            (d.remite?'<br>A quien se remite: <b>'+d.remite+'</b>':'')+
-            (d.asunto?'<br>Asunto: <b>'+d.asunto+'</b>':''),
+            (d.remite?'<br>A quien se remite: <b>'+esc(d.remite)+'</b>':'')+
+            (d.asunto?'<br>Asunto: <b>'+esc(d.asunto)+'</b>':''),
     nota:'Se borra tambien del Google Sheets y no se puede recuperar.',
     textoSi:'Si, borrar', textoNo:'No, cancelar'
-  }, function(){ eliminarConfirmado(idx); });
+  }, function(){ eliminarConfirmado(tipo, d); });
 }
 
-function eliminarConfirmado(idx){
-  var d=DB[tipoActual][idx];
-  if(!d) return;
+function eliminarConfirmado(tipo, d){
   showLoad('Eliminando...');
-  apiPost({accion:'eliminar',tipo:tipoActual,no:d.no,anio:d.anio||String(ANIO_BASE)},function(err,res){
+  apiPost({accion:'eliminar',tipo:tipo,no:d.no,anio:d.anio||String(ANIO_BASE)},function(err,res){
     if(!err&&res&&res.ok){
-      DB[tipoActual].splice(idx,1); actualizarTabs(); poblarResp(); render();
+      cambios++;
+      DB[tipo]=DB[tipo].filter(function(x){ return !(x.no===d.no && anioDe(x)===anioDe(d)); }); actualizarTabs(); poblarResp(); render();
       syncStatus('ok','Sincronizado'); toast('Registro N '+d.no+' eliminado','warn');
-      registrarBitacora('Elimino', getTipo(tipoActual).label, d.no, 'Registro eliminado');
+      registrarBitacora('Elimino', getTipo(tipo).label, d.no, 'Registro eliminado');
     } else { toast('No se elimino: '+((res&&res.error)||'sin conexion'),'error'); }
     hideLoad();
   });
@@ -1895,6 +1997,17 @@ function abrirImportar(){
   document.getElementById('modal-importar').classList.add('show');
 }
 
+/* Cambiar seccion o anio despues de Revisar vuelve a buscar repetidos */
+var importando=false;
+function impRevisarDeNuevo(){ if(IMP_GRID.length && !importando) impAplicar(); }
+document.getElementById('imp-tipo').addEventListener('change', impRevisarDeNuevo);
+document.getElementById('imp-anio').addEventListener('input', impRevisarDeNuevo);
+document.getElementById('imp-texto').addEventListener('input', function(){
+  if(!IMP_GRID.length || importando) return;
+  IMP_GRID=[]; IMP_FILAS=[];
+  document.getElementById('imp-btn-subir').disabled=true;
+  document.getElementById('imp-resumen').textContent='Cambio el texto: pulse Revisar de nuevo.';
+});
 function cerrarImportar(){
   document.getElementById('modal-importar').classList.remove('show');
 }
@@ -2146,14 +2259,16 @@ function impAplicar(){
 /* ---------- subir ---------- */
 
 function ejecutarImport(){
-  if(!IMP_FILAS.length) return;
+  if(!IMP_FILAS.length || importando) return;
   if(BACKEND_OK===false){
     toast('Falta publicar la version '+VERSION_MINIMA+' del Apps Script','error');
     return;
   }
   var tipo=document.getElementById('imp-tipo').value;
+  var anioImp=(document.getElementById('imp-anio').value||'').trim();
   var total=IMP_FILAS.length;
   var tandas=[];
+  importando=true;
   for(var i=0;i<total;i+=IMP_POR_TANDA) tandas.push(IMP_FILAS.slice(i,i+IMP_POR_TANDA));
 
   document.getElementById('imp-btn-subir').disabled=true;
@@ -2173,7 +2288,7 @@ function ejecutarImport(){
   function siguiente(){
     if(fallo || hechas>=tandas.length){ terminar(); return; }
     apiPost({accion:'importar', tipo:tipo, usuario:(usuarioActual?usuarioActual.nombre:''),
-             anio:(document.getElementById('imp-anio').value||'').trim(),
+             anio:anioImp,
              filas:tandas[hechas]}, function(err,res){
       if(err || !res || !res.ok){
         fallo = (res && res.error) ? res.error : 'No hubo respuesta del servidor';
@@ -2187,7 +2302,7 @@ function ejecutarImport(){
   }
 
   function terminar(){
-    guardandoAhora=false;
+    guardandoAhora=false; importando=false; cambios++;
     if(fallo){
       document.getElementById('imp-progreso-txt').innerHTML=
         '<b style="color:#b02020;">Se detuvo:</b> '+impEscapar(fallo)+
@@ -2229,18 +2344,18 @@ function renderUsuarios(){
     var rolHtml='<span class="'+(u.rol==='admin'?'rol-admin':'rol-usuario')+'">'+(u.rol==='admin'?'Admin':'Usuario')+'</span>';
     var acciones='';
     if(!esSelf && !esProt){
-      acciones+='<button class="btn btn-primary btn-sm" style="margin-right:4px" data-uid="'+u.id+'" onclick="cambiarPass(this.dataset.uid)">Clave</button>';
-      acciones+='<button class="btn btn-morado btn-sm" style="margin-right:4px" data-uid="'+u.id+'" onclick="toggleRol(this.dataset.uid)">Rol</button>';
-      acciones+='<button class="btn btn-sm" style="background:#e0f4fd;color:#b35c00;margin-right:4px" data-uid="'+u.id+'" onclick="abrirPermisos(this.dataset.uid)">Acceso</button>';
-      acciones+='<button class="btn btn-danger btn-sm" data-uid="'+u.id+'" onclick="borrarUsuario(this.dataset.uid)">Borrar</button>';
+      acciones+='<button class="btn btn-primary btn-sm" style="margin-right:4px" data-uid="'+esc(u.id)+'" onclick="cambiarPass(this.dataset.uid)">Clave</button>';
+      acciones+='<button class="btn btn-morado btn-sm" style="margin-right:4px" data-uid="'+esc(u.id)+'" onclick="toggleRol(this.dataset.uid)">Rol</button>';
+      acciones+='<button class="btn btn-sm" style="background:#e0f4fd;color:#b35c00;margin-right:4px" data-uid="'+esc(u.id)+'" onclick="abrirPermisos(this.dataset.uid)">Acceso</button>';
+      acciones+='<button class="btn btn-danger btn-sm" data-uid="'+esc(u.id)+'" onclick="borrarUsuario(this.dataset.uid)">Borrar</button>';
     } else {
       acciones='<span style="font-size:11px;color:#7b9491">'+(esSelf?'(sesion activa)':'(protegido)')+'</span>';
-      if(esSelf) acciones+=' <button class="btn btn-primary btn-sm" data-uid="'+u.id+'" onclick="cambiarPass(this.dataset.uid)">Cambiar mi clave</button>';
+      if(esSelf) acciones+=' <button class="btn btn-primary btn-sm" data-uid="'+esc(u.id)+'" onclick="cambiarPass(this.dataset.uid)">Cambiar mi clave</button>';
     }
     var tr=document.createElement('tr');
-    tr.innerHTML='<td><div class="u-av">'+u.nombre.charAt(0).toUpperCase()+'</div></td>'
-      +'<td><strong>'+u.nombre+'</strong></td>'
-      +'<td><code style="font-size:12px;color:#16787f">'+u.id+'</code></td>'
+    tr.innerHTML='<td><div class="u-av">'+esc(u.nombre.charAt(0).toUpperCase())+'</div></td>'
+      +'<td><strong>'+esc(u.nombre)+'</strong></td>'
+      +'<td><code style="font-size:12px;color:#16787f">'+esc(u.id)+'</code></td>'
       +'<td><span style="font-family:monospace;font-size:12px;color:#7b9491">&bull;&bull;&bull;&bull;</span></td>'
       +'<td>'+rolHtml+'</td>'
       +'<td style="white-space:nowrap">'+acciones+'</td>';
@@ -2256,12 +2371,11 @@ function agregarUsuario(){
   if(!nombre||!id||!pass){toast('Complete todos los campos','warn');return;}
   for(var i=0;i<USUARIOS.length;i++){if(USUARIOS[i].id===id){toast('El ID ya existe','error');return;}}
   USUARIOS.push({id:id,nombre:nombre,pass:pass,rol:rol,tabs:TODOS_TIPOS.slice()});
-  rebuildLoginSelect(); renderUsuarios(); guardarUsuariosEnSheets();
+  rebuildLoginSelect(); renderUsuarios(); guardarUsuariosEnSheets(false,'Usuario '+nombre+' agregado');
   document.getElementById('u-nombre').value='';
   document.getElementById('u-id').value='';
   document.getElementById('u-pass').value='';
   document.getElementById('u-rol').value='usuario';
-  toast('Usuario '+nombre+' agregado');
 }
 
 function borrarUsuario(uid){
@@ -2273,7 +2387,7 @@ function borrarUsuario(uid){
   if(u.id===usuarioActual.id){toast('No puedes eliminar tu cuenta activa','error');return;}
   confirmar({
     icono:'&#128100;', titulo:'Borrar usuario',
-    mensaje:'Vas a borrar al usuario <b>'+u.nombre+'</b>.',
+    mensaje:'Vas a borrar al usuario <b>'+esc(u.nombre)+'</b>.',
     nota:'Perdera el acceso al sistema de inmediato.',
     textoSi:'Si, borrar', textoNo:'No, cancelar'
   }, function(){
@@ -2282,30 +2396,33 @@ function borrarUsuario(uid){
     if(j===-1) return;
     var nom=USUARIOS[j].nombre;
     USUARIOS.splice(j,1);
-    rebuildLoginSelect(); renderUsuarios(); guardarUsuariosEnSheets();
-    toast('Usuario '+nom+' eliminado','warn');
+    rebuildLoginSelect(); renderUsuarios(); guardarUsuariosEnSheets(false,'Usuario '+nom+' eliminado');
   });
 }
 
 function toggleRol(uid){
-  for(var i=0;i<USUARIOS.length;i++){
-    if(USUARIOS[i].id===uid){
-      USUARIOS[i].rol=USUARIOS[i].rol==='admin'?'usuario':'admin';
-      renderUsuarios(); guardarUsuariosEnSheets();
-      toast('Rol de '+USUARIOS[i].nombre+' cambiado a '+USUARIOS[i].rol);
-      return;
-    }
-  }
+  var u=USUARIOS.filter(function(x){ return x.id===uid; })[0];
+  if(!u) return;
+  var nuevo=u.rol==='admin'?'usuario':'admin';
+  confirmar({
+    icono:'&#128100;', titulo:'Cambiar rol',
+    mensaje:'<b>'+esc(u.nombre)+'</b> pasara a ser <b>'+(nuevo==='admin'?'administrador':'usuario')+'</b>.',
+    nota:nuevo==='admin'?'Podra administrar usuarios, importar y ver la actividad.':'', notaSuave:true,
+    textoSi:'Si, cambiar', textoNo:'No, cancelar', claseSi:'btn-primary'
+  }, function(){
+    u.rol=nuevo;
+    renderUsuarios(); guardarUsuariosEnSheets(false,'Rol de '+u.nombre+' cambiado a '+nuevo);
+  });
 }
 
 function cambiarPass(uid){
   for(var i=0;i<USUARIOS.length;i++){
     if(USUARIOS[i].id===uid){
       var nueva=prompt('Nueva contrasena para '+USUARIOS[i].nombre+':');
-      if(!nueva||nueva.trim().length<4){toast('Contrasena muy corta (min 4 caracteres)','warn');return;}
+      if(nueva===null) return;   // cancelo
+      if(nueva.trim().length<4){toast('Contrasena muy corta (min 4 caracteres)','warn');return;}
       USUARIOS[i].pass=nueva.trim();
-      renderUsuarios(); guardarUsuariosEnSheets(uid===usuarioActual.id);
-      toast('Contrasena de '+USUARIOS[i].nombre+' actualizada');
+      renderUsuarios(); guardarUsuariosEnSheets(uid===usuarioActual.id,'Contrasena de '+USUARIOS[i].nombre+' actualizada');
       return;
     }
   }
@@ -2357,8 +2474,7 @@ function guardarPermisos(){
       break;
     }
   }
-  guardarUsuariosEnSheets();
-  toast('Permisos guardados.','success');
+  guardarUsuariosEnSheets(false,'Permisos guardados.');
   cerrarPermisos();
 }
 
@@ -2373,12 +2489,15 @@ function registrarBitacora(accion, tipo, no, detalle){
 
 function cargarBitacora(cb){
   apiGet('bitacora', function(err, rows){
-    if(err || !Array.isArray(rows)){ if(cb) cb(); return; }
+    if(err || !Array.isArray(rows)){ if(cb) cb(err || new Error('Sin respuesta')); return; }
     BITACORA = [];
     rows.filter(function(r){ return r[0] && String(r[0]).trim()!==''; })
       .forEach(function(r){
-        BITACORA.push({fecha:String(r[0]||''),usuario:String(r[1]||''),accion:String(r[2]||''),tipo:String(r[3]||''),no:String(r[4]||''),detalle:String(r[5]||'')});
+        BITACORA.push({fecha:fechaHora(r[0]),usuario:String(r[1]||''),accion:String(r[2]||''),tipo:String(r[3]||''),no:String(r[4]||''),detalle:String(r[5]||'')});
       });
+    // Lo mas reciente primero
+    var n=BITACORA.length;
+    if(n>1 && claveFecha(BITACORA[0].fecha)<=claveFecha(BITACORA[n-1].fecha)) BITACORA.reverse();
     if(cb) cb();
   });
 }
@@ -2391,16 +2510,24 @@ function abrirActividad(){
   TIPOS.forEach(function(t){ (DB[t.id]||[]).forEach(function(d){ if(d.resp&&resps.indexOf(d.resp.trim())===-1) resps.push(d.resp.trim()); }); });
   resps.sort();
   selU.innerHTML='<option value="">Todos</option>';
-  resps.forEach(function(r){ selU.innerHTML+='<option value="'+r+'">'+r+'</option>'; });
-  var anios=[]; var anioA=String(ANIO_BASE);
-  TIPOS.forEach(function(t){ (DB[t.id]||[]).forEach(function(d){ var a=d.anio||anioA; if(anios.indexOf(a)===-1) anios.push(a); }); });
+  resps.forEach(function(r){ selU.innerHTML+='<option value="'+esc(r)+'">'+esc(r)+'</option>'; });
+  var anios=[];
+  TIPOS.forEach(function(t){ (DB[t.id]||[]).forEach(function(d){ var a=String(anioDe(d)); if(anios.indexOf(a)===-1) anios.push(a); }); });
   anios.sort().reverse();
   selA.innerHTML='<option value="">Todos</option>';
   anios.forEach(function(a){ selA.innerHTML+='<option value="'+a+'">'+a+'</option>'; });
   selT.innerHTML='<option value="">Todas</option>';
   TIPOS.forEach(function(t){ selT.innerHTML+='<option value="'+t.id+'">'+t.label+'</option>'; });
   renderActividad();
-  cargarBitacora(function(){ renderBitacora(); });
+  cargarBitacora(function(err){
+    if(err) toast('No se pudo leer la bitacora','warn');
+    BITACORA.forEach(function(b){
+      if(!b.usuario || resps.indexOf(b.usuario)!==-1) return;
+      resps.push(b.usuario);
+      var o=document.createElement('option'); o.value=o.textContent=b.usuario; selU.appendChild(o);
+    });
+    renderBitacora();
+  });
   document.getElementById('modal-actividad').classList.add('show');
 }
 
@@ -2410,19 +2537,18 @@ function renderActividad(){
   var filtU=document.getElementById('act-usuario').value;
   var filtA=document.getElementById('act-anio').value;
   var filtT=document.getElementById('act-tipo').value;
-  var anioA=String(ANIO_BASE);
   var mapa={};
   TIPOS.forEach(function(t){
     if(filtT && t.id!==filtT) return;
     (DB[t.id]||[]).forEach(function(d){
       var resp=(d.resp||'Sin asignar').trim();
-      var anio=d.anio||anioA;
+      var anio=String(anioDe(d));
       if(filtU && resp!==filtU) return;
       if(filtA && anio!==filtA) return;
       var key=resp+'|'+t.id;
       if(!mapa[key]) mapa[key]={resp:resp,tipo:t.id,label:t.label,count:0,ultima:''};
       mapa[key].count++;
-      if(!mapa[key].ultima||d.fecha>mapa[key].ultima) mapa[key].ultima=d.fecha;
+      if(!mapa[key].ultima||claveFecha(d.fecha)>claveFecha(mapa[key].ultima)) mapa[key].ultima=d.fecha;
     });
   });
   var totales={};
@@ -2432,7 +2558,7 @@ function renderActividad(){
   Object.keys(totales).sort().forEach(function(r){
     cards.innerHTML+='<div style="background:#e3f0ef;border-radius:6px;padding:8px;text-align:center;border:1.5px solid #bdd4d1;">'
       +'<div style="font-family:Barlow Condensed,sans-serif;font-weight:700;font-size:20px;color:#0f5257;">'+totales[r]+'</div>'
-      +'<div style="font-size:10px;color:#7b9491;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'+r+'</div></div>';
+      +'<div style="font-size:10px;color:#7b9491;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'+esc(r)+'</div></div>';
   });
   if(!Object.keys(totales).length) cards.innerHTML='<div style="color:#7b9491;font-style:italic;padding:10px;">Sin registros.</div>';
   var tbody=document.getElementById('act-tbody');
@@ -2443,28 +2569,33 @@ function renderActividad(){
   } else {
     filas.forEach(function(f){
       tbody.innerHTML+='<tr style="border-bottom:1px solid #bdd4d1;">'
-        +'<td style="padding:8px 12px;font-weight:500;">'+f.resp+'</td>'
+        +'<td style="padding:8px 12px;font-weight:500;">'+esc(f.resp)+'</td>'
         +'<td style="padding:8px 12px;color:#7b9491;">'+f.label+'</td>'
         +'<td style="padding:8px 12px;text-align:center;font-family:Barlow Condensed,sans-serif;font-weight:700;font-size:16px;color:#0f5257;">'+f.count+'</td>'
-        +'<td style="padding:8px 12px;color:#7b9491;font-size:12px;">'+f.ultima+'</td></tr>';
+        +'<td style="padding:8px 12px;color:#7b9491;font-size:12px;">'+esc(f.ultima)+'</td></tr>';
     });
   }
+  renderBitacora();
 }
 
 function renderBitacora(){
   var tbody=document.getElementById('bit-tbody');
-  if(!BITACORA.length){ tbody.innerHTML='<tr><td colspan="5" style="text-align:center;padding:20px;color:#7b9491;font-style:italic;">Sin modificaciones registradas.</td></tr>'; return; }
-  tbody.innerHTML='';
-  BITACORA.forEach(function(b){
+  var fU=document.getElementById('act-usuario').value, fA=document.getElementById('act-anio').value, fT=document.getElementById('act-tipo').value;
+  var filas=BITACORA.filter(function(b){
+    return (!fU||b.usuario===fU) && (!fA||claveFecha(b.fecha).slice(0,2)===fA.slice(2)) &&
+           (!fT||b.tipo===fT||b.tipo===getTipo(fT).label);
+  });
+  if(!filas.length){ tbody.innerHTML='<tr><td colspan="5" style="text-align:center;padding:20px;color:#7b9491;font-style:italic;">Sin modificaciones registradas.</td></tr>'; return; }
+  tbody.innerHTML=filas.map(function(b){
     var color=b.accion==='Elimino'?'#fde0e0':b.accion==='Edito'?'#fff8e6':'#dff0e8';
     var tcolor=b.accion==='Elimino'?'#b02020':b.accion==='Edito'?'#c07000':'#1a7a44';
-    tbody.innerHTML+='<tr style="border-bottom:1px solid #bdd4d1;">'
-      +'<td style="padding:8px 12px;font-size:12px;color:#7b9491;">'+b.fecha+'</td>'
-      +'<td style="padding:8px 12px;font-weight:500;">'+b.usuario+'</td>'
-      +'<td style="padding:8px 12px;"><span style="background:'+color+';color:'+tcolor+';padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700;">'+b.accion+'</span></td>'
-      +'<td style="padding:8px 12px;color:#7b9491;">'+b.tipo+'</td>'
-      +'<td style="padding:8px 12px;font-size:12px;">'+b.detalle+' (N '+b.no+')</td></tr>';
-  });
+    return '<tr style="border-bottom:1px solid #bdd4d1;">'
+      +'<td style="padding:8px 12px;font-size:12px;color:#7b9491;">'+esc(b.fecha)+'</td>'
+      +'<td style="padding:8px 12px;font-weight:500;">'+esc(b.usuario)+'</td>'
+      +'<td style="padding:8px 12px;"><span style="background:'+color+';color:'+tcolor+';padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700;">'+esc(b.accion)+'</span></td>'
+      +'<td style="padding:8px 12px;color:#7b9491;">'+esc(b.tipo)+'</td>'
+      +'<td style="padding:8px 12px;font-size:12px;">'+esc(b.detalle)+' (N '+esc(b.no)+')</td></tr>';
+  }).join('');
 }
 
 function actTab(tab){
@@ -2500,7 +2631,6 @@ document.getElementById('filtro-dest').addEventListener('change', render);
 // Si cierran la pestana con un numero apartado, se intenta devolverlo de
 // inmediato; si no alcanza, el servidor lo libera solo por vencimiento.
 window.addEventListener('beforeunload', function(ev){
-  colaGuardar();
   if(!COLA.length) return;   // nada apartado que devolver: solo avisar si falta enviar
   ev.preventDefault();
   ev.returnValue='Hay '+COLA.length+' registro(s) sin enviar. Se reenviaran al volver a entrar.';
@@ -2538,7 +2668,11 @@ window.addEventListener('beforeunload', function(ev){
     titulo: 'Control de Documentos Capacitaciones',
     esAdmin: function(){ return !!(usuarioActual && usuarioActual.rol === 'admin'); },
     quien:   function(){ return usuarioActual ? usuarioActual.nombre : ''; },
+    /* La bitacora se lee justo antes, para que el respaldo la lleve completa */
+    antes:   function(cb){ cargarBitacora(function(err){ if(err) alert('No se pudo leer la bitacora: el respaldo sale sin los ultimos movimientos.'); cb(); }); },
     hojas: function(obj){
+      /* Sin haber leido todas las secciones, el respaldo saldria incompleto y enganaria */
+      if(TIPOS.some(function(t){ return !LEIDAS[t.id]; })) return [];
       var h = [], i;
       var etqStd = {no:'No.', remite:'Remitido a', resp:'Realizado por', fecha:'Fecha',
                     asunto:'Asunto', fact:'Fecha actividad', anio:'Anio'};
@@ -2675,7 +2809,16 @@ window.addEventListener('beforeunload', function(ev){
 
   var generando = false;
   function generar(){
-    if(generando) return;
+    if(generando || !soyAdmin()) return;
+    generando = true;
+    pintarBotones('Generando...', true);
+    CFG.antes(function(){
+      generando = false;
+      pintarBotones('Descargar respaldo', false);
+      if(soyAdmin()) generarYa();
+    });
+  }
+  function generarYa(){
     var res = armarHojas();
     if(!res.total){
       alert('Todavia no hay informacion cargada para respaldar.\n\nEspera a que la app termine de cargar los datos e intenta de nuevo.');
