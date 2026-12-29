@@ -115,7 +115,7 @@ td.resp-cell{white-space:nowrap;font-weight:500;}
 /* MODAL */
 .modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,20,50,.55);z-index:200;align-items:center;justify-content:center;}
 .modal-overlay.show{display:flex;}
-.modal{background:#fff;border-radius:12px;padding:28px 32px;width:540px;max-width:95vw;box-shadow:0 8px 40px rgba(0,0,0,.3);}
+.modal{background:#fff;border-radius:12px;padding:28px 32px;width:540px;max-width:95vw;max-height:95vh;overflow-y:auto;box-shadow:0 8px 40px rgba(0,0,0,.3);}
 .modal-hdr{display:flex;align-items:center;gap:12px;margin-bottom:20px;padding-bottom:14px;border-bottom:2px solid #dde3ed;}
 .modal-hdr .mi{font-size:24px;}.modal-hdr h2{font-family:'Barlow Condensed',sans-serif;font-size:20px;font-weight:700;text-transform:uppercase;color:#003366;}
 .campo{margin-bottom:14px;}
@@ -427,7 +427,7 @@ var USUARIOS = [];   // los entrega el servidor; aqui no se escribe ninguno
 
 /* Version de ESTE archivo: se ve abajo de la barra, a la derecha. Sirve para
    saber si el navegador usa la copia nueva o una vieja que quedo en cache. */
-var VERSION_APP = '2026.12.20-2';
+var VERSION_APP = '2026.12.28-2';
 document.getElementById('ver-app').textContent = 'v' + VERSION_APP;
 
 /* ===================== ESTADO ===================== */
@@ -438,6 +438,7 @@ var usuarioActual = null;
 var tipoActual = 'Memorando';
 var editIdx = null;
 var editNo = null;
+var editOp = null;      // opId del registro que se edita, si aun no llega al Sheet
 var sortCol = 'no';
 var sortAsc = false;
 var guardandoAhora = false;
@@ -520,23 +521,36 @@ function leerContadores(){
   apiGet('Correlativos', function(err,rows){
     if(err || !Array.isArray(rows)) return;
     rows.forEach(function(r){
-      var f = limpiarFecha(r[2]).match(/(\d{2})\s*$/);
-      if(f && Number(r[1])>0) contadores[String(r[0]).trim()] = {no:Number(r[1]), aa:Number(f[1])};
+      var f = claveFecha(limpiarFecha(r[2]));
+      if(f && Number(r[1])>0) contadores[String(r[0]).trim()] = {no:Number(r[1]), aa:Number(f.slice(0,2))};
     });
   });
 }
-/* El servidor guardo el registro con otro N: se corrige la marca guardada */
-function corregirMarca(tipo, payload, noNuevo){
+/* Cambia el N interno de un pendiente y, con el, su marca de anio */
+function renumerar(p, nuevo){
+  var m = String(p.payload.obs||'').match(RE_MARCA);
+  if(m) p.payload.obs = conMarca(p.payload.obs.replace(RE_MARCA,''), {n:Number(m[1])+nuevo-Number(p.payload.no), anio:Number(m[2])});
+  p.payload.no = nuevo;
+}
+/* Cambios que esperan detras de un registro nuevo que aun no llega al Sheet */
+function seguidores(tipo, payload){
+  return pendientes.filter(function(q){ return q.tipo===tipo && q.payload!==payload && q.payload.accion!=='agregar' && Number(q.payload.no)===Number(payload.no); });
+}
+/* El servidor guardo el registro con otro N: se corrige la marca guardada y se
+   mueven con el los cambios en espera, para que no caigan en el documento de otro */
+function corregirMarca(tipo, payload, noNuevo){   // la llama confirmarPend(), que guarda la lista
+  var sig = seguidores(tipo, payload);
+  sig.forEach(function(q){ renumerar(q, Number(noNuevo)); });
   var m = String(payload.obs||'').match(RE_MARCA);
   if(!m) return Number(noNuevo);
   var marca = {n:Number(noNuevo)-(Number(payload.no)-Number(m[1])), anio:Number(m[2])};
   (DB[tipo]||[]).forEach(function(d){ if(Number(d.no)===Number(noNuevo)) d.marca=marca; });
+  if(sig.length) return marca.n;   // el cambio en espera ya lleva la marca corregida
   var p = {};
   for(var k in payload) p[k]=payload[k];
   p.accion='editar'; p.no=Number(noNuevo); p.opId=nuevoOpId(); p.reservado=0;
   p.obs = conMarca(payload.obs.replace(RE_MARCA,''), marca);
   pendientes.push({tipo:tipo, payload:p});
-  guardarPendientes();
   setTimeout(reenviarPendientes, 800);
   return marca.n;
 }
@@ -572,6 +586,8 @@ var hojasReales = {};
 function consultarHojasReales(){
   apiPost({accion:'diagnostico'}, function(err,res){
     if(!err && res && res.ok && res.hojas) hojasReales = res.hojas;
+    // Una hoja que existe pero esta vacia ya se puede usar
+    if(usuarioActual && tiposPermitidos().some(function(t){ var d=diagLectura[t.id]; return hojasReales[t.id] && origenDatos[t.id]!=='sheets' && d && d.ok && !d.descartadas; })) cargarDatosSheets(true);
   });
 }
 
@@ -582,48 +598,140 @@ var reservaEnCurso   = false;
 /* Operaciones que no llegaron a Sheets. Se guardan en el navegador para que
    NO se pierdan si se cierra la pestana antes de recuperar la conexion. */
 var PEND_KEY = 'corr2026_pendientes';
+var cambios = 0;    // sube con cada cambio confirmado: una lectura pedida antes ya no sirve
+var sesionN = 0;    // sube al entrar y al salir: lo que llega de otra sesion se descarta
 var pendientes = [];
-try{
-  var _pj = localStorage.getItem(PEND_KEY);
-  if(_pj) pendientes = JSON.parse(_pj) || [];
-  pendientes.forEach(function(p){ delete p.enviando; });
-}catch(e){ pendientes = []; }
-function guardarPendientes(){
-  try{ localStorage.setItem(PEND_KEY, JSON.stringify(pendientes)); }catch(e){}
+/* La lista guardada en el equipo es de TODAS las pestanas abiertas. Nunca se
+   escribe directo desde la memoria: guardarPendientes(cambio) la vuelve a leer,
+   aplica solo ese cambio y la guarda. Asi una pestana no borra lo de otra. */
+var ENV_KEY = 'corr2026_enviados';   // ultimos registros nuevos enviados: [[opId, N definitivo]]
+var PESTANA = nuevoOpId();           // identifica a esta pestana
+var ENVIO_MS = 40000;                // mas que la espera maxima de llamar()
+var soloMemoria = false;             // el navegador no dejo guardar: se sigue sin copia en el equipo
+function ocupado(p){                 // alguna pestana lo esta enviando ahora
+  var falta = p.envia ? p.envia.hasta-Date.now() : 0;
+  return falta>0 && falta<=ENVIO_MS;
+}
+function enviadosN(){
+  try{ var v=JSON.parse(localStorage.getItem(ENV_KEY)||'[]'); return Array.isArray(v)?v:[]; }catch(e){ return []; }
+}
+function copiarEn(a,b){ for(var k in a) if(!(k in b)) delete a[k]; for(var j in b) a[j]=b[j]; }
+/* El registro nuevo opId cambio de N: se mueve en pantalla y en la ventana de editar */
+function moverLocal(tipo, opId, a){
+  (DB[tipo]||[]).forEach(function(d){
+    if(d.op!==opId || Number(d.no)===Number(a)) return;
+    if(d.marca) d.marca={n:d.marca.n+Number(a)-Number(d.no), anio:d.marca.anio};
+    d.no=Number(a);
+  });
+  if(editOp===opId && editNo!==null) editNo=Number(a);
+}
+/* Trae la lista del equipo. Los objetos que ya se tenian se conservan, porque
+   hay envios en curso que los usan. Devuelve true si otra pestana saco alguno */
+function leerPendientes(){
+  if(soloMemoria) return false;
+  var lista;
+  try{ lista=JSON.parse(localStorage.getItem(PEND_KEY)||'[]'); }catch(e){ return false; }
+  if(!Array.isArray(lista)) lista=[];
+  var mios={}, cambio=false, salio=false;
+  pendientes.forEach(function(p){ mios[p.payload.opId]=p; });
+  pendientes = lista.filter(function(q){ return q && q.payload; }).map(function(q){
+    var id=q.payload.opId, p=mios[id];
+    if(!p){ cambio=true; return q; }
+    delete mios[id];
+    if(Number(p.payload.no)!==Number(q.payload.no)){ cambio=true; moverLocal(p.tipo,id,q.payload.no); }
+    var pl=p.payload;
+    copiarEn(pl,q.payload); copiarEn(p,q); p.payload=pl;
+    return p;
+  });
+  var env=enviadosN();
+  for(var id in mios){
+    salio=true;
+    if(mios[id].payload.accion!=='agregar') continue;
+    var fin=env.filter(function(x){ return x[0]===id; })[0], t=mios[id].tipo;
+    if(fin) moverLocal(t,id,fin[1]);
+    else DB[t]=(DB[t]||[]).filter(function(d){ return d.op!==id; });   // se descarto
+  }
+  if(salio) cambios++;
+  if((cambio||salio) && usuarioActual){
+    TIPOS.forEach(function(t){ if(origenDatos[t.id]==='sheets') aplicarPendientesLocal(t.id); });
+    actualizarTabs(); render(); pintarPendientes();
+  }
+  return salio;
+}
+function guardarPendientes(cambio){
+  leerPendientes();
+  cambio();
+  try{ if(!soloMemoria) localStorage.setItem(PEND_KEY, JSON.stringify(pendientes)); }catch(e){ soloMemoria=true; }
   pintarPendientes();
 }
+leerPendientes();
+/* Otra pestana cambio la lista */
+window.addEventListener('storage',function(e){
+  if(e.key!==PEND_KEY && e.key!==null) return;
+  var salio=leerPendientes();
+  if(!usuarioActual) return;
+  pintarPendientes();
+  if(salio && !document.getElementById('modal-doc').classList.contains('show')) cargarDatosSheets(true);
+});
+/* Al cerrar o recargar se suelta lo que se estaba enviando, para que otra
+   pestana (o esta misma al volver) lo siga sin esperar */
+window.addEventListener('pagehide',function(){
+  function mio(p){ return p.envia && p.envia.pestana===PESTANA; }
+  if(pendientes.some(mio)) guardarPendientes(function(){ pendientes.filter(mio).forEach(function(p){ delete p.envia; }); });
+});
 /* Cada cambio entra a la lista ANTES de enviarse y sale cuando el servidor
    confirma: si se cierra la pestana a medio envio, no se pierde. El opId evita
    que el reintento lo duplique.
-     p.enviando = guardar()/eliminarDoc() lo tiene en vuelo
+     p.envia    = una pestana lo tiene en vuelo; las demas esperan a que venza
+     Dos cambios del mismo N salen en orden: el segundo espera al primero
      p.error    = el servidor lo rechazo 3 veces; espera a que el usuario decida */
 function pendPorEnviar(){
   if(!usuarioActual) return [];
   var ok=tiposPermitidos().map(function(t){ return t.id; });
-  return pendientes.filter(function(p){
-    return !p.enviando && !p.error && ok.indexOf(p.tipo)!==-1 && (p.payload.accion!=='eliminar' || usuarioActual.rol==='admin');
+  return pendientes.filter(function(p,i){
+    var antes = pendientes.slice(0,i).some(function(q){ return q.tipo===p.tipo && Number(q.payload.no)===Number(p.payload.no); });
+    return !antes && !ocupado(p) && !p.error && ok.indexOf(p.tipo)!==-1 && (p.payload.accion!=='eliminar' || usuarioActual.rol==='admin');
   });
 }
-function agregarPend(payload){
-  var p = {tipo:payload.tipo, payload:payload, enviando:true};
-  pendientes.push(p); guardarPendientes();
+function agregarPend(payload, enEspera){
+  var p = {tipo:payload.tipo, payload:payload};
+  if(!enEspera) p.envia = {pestana:PESTANA, hasta:Date.now()+ENVIO_MS};
+  guardarPendientes(function(){ pendientes.push(p); });
   return p;
 }
 function quitarPend(p){
-  var i = pendientes.indexOf(p);
-  if(i>=0) pendientes.splice(i,1);
-  guardarPendientes();
+  guardarPendientes(function(){
+    var i = pendientes.indexOf(p);
+    if(i>=0) pendientes.splice(i,1);
+  });
+  cambios++;
+}
+/* El servidor confirmo p: sale de la lista. Si guardo el registro con otro N,
+   se mueve todo lo que dependia de el y se devuelve su nuevo N oficial */
+function confirmarPend(p, res){
+  var pl=p.payload, nuevo=Number(res.no)||Number(pl.no), oficial=0;
+  if(pl.accion==='agregar') try{ localStorage.setItem(ENV_KEY, JSON.stringify(enviadosN().concat([[pl.opId,nuevo]]).slice(-50))); }catch(e){}
+  guardarPendientes(function(){
+    if(pl.accion==='agregar' && nuevo!==Number(pl.no)){
+      moverLocal(p.tipo, pl.opId, nuevo);
+      oficial=corregirMarca(p.tipo, pl, nuevo);
+    }
+    var i = pendientes.indexOf(p);
+    if(i>=0) pendientes.splice(i,1);
+  });
+  cambios++;
+  return oficial;
 }
 /* El envio no se confirmo. Devuelve el texto para el usuario */
 function pendFallo(p, res){
-  p.enviando = false;
   var rechazo = res && res.ok===false;
-  if(rechazo){
+  guardarPendientes(function(){
+    delete p.envia;
+    if(!rechazo) return;
     p.intentos = (p.intentos||0)+1;
     p.motivo = String(res.error||'motivo desconocido');
     if(p.intentos>=3) p.error = p.motivo;
-  }
-  guardarPendientes();
+  });
   return rechazo ? 'El servidor no lo acepto: '+p.motivo : 'Sin conexion';
 }
 function pendDe(tipo, no){
@@ -636,29 +744,32 @@ function pintarPendientes(){
 }
 function listarPendientes(){
   var acc = {agregar:'Nuevo', editar:'Cambio', eliminar:'Eliminacion'};
-  document.getElementById('pend-body').innerHTML = pendientes.map(function(p,i){
+  document.getElementById('pend-body').innerHTML = pendientes.map(function(p){
     return '<div class="pend-item"><div><strong>'+(acc[p.payload.accion]||'')+' - '+esc(getTipo(p.tipo).label)+' N '+numeroOficial(p.payload)+'</strong> '
       +esc(p.payload.remite||'')+(p.payload.asunto?' - '+esc(p.payload.asunto):'')
-      +(p.motivo?'<small class="err">El servidor respondio: '+esc(p.motivo)+'</small>':'<small>'+(p.enviando?'Enviando...':'Se envia solo al volver la conexion')+'</small>')
-      +'</div>'+(p.enviando?'':'<button class="btn btn-danger btn-sm" onclick="descartarPend('+i+')">Descartar</button>')+'</div>';
+      +(p.motivo?'<small class="err">El servidor respondio: '+esc(p.motivo)+'</small>':'<small>'+(ocupado(p)?'Enviando...':'Se envia solo al volver la conexion')+'</small>')
+      +'</div>'+(ocupado(p)?'':'<button class="btn btn-danger btn-sm" onclick="descartarPend(\''+esc(p.payload.opId)+'\')">Descartar</button>')+'</div>';
   }).join('') || '<p style="color:#8899aa;">No hay nada pendiente: todo esta en el Google Sheet.</p>';
 }
 function abrirPendientes(){ listarPendientes(); document.getElementById('modal-pend').classList.add('show'); }
 function cerrarPendientes(){ document.getElementById('modal-pend').classList.remove('show'); }
 function reintentarPendientes(){
-  pendientes.forEach(function(p){ delete p.error; p.intentos=0; });
-  guardarPendientes(); reenviarPendientes();
+  guardarPendientes(function(){ pendientes.forEach(function(p){ delete p.error; p.intentos=0; }); });
+  reenviarPendientes();
 }
-function descartarPend(i){
-  var p = pendientes[i];
+function descartarPend(opId){
+  var p = pendientes.filter(function(q){ return q.payload.opId===opId; })[0];
   if(!p) return;
   confirmar({icono:'&#128465;', titulo:'Descartar pendiente',
     mensaje:'Vas a descartar el cambio del <b>N '+numeroOficial(p.payload)+'</b> de '+esc(getTipo(p.tipo).label)+'.',
     nota:'Se pierde lo que se escribio y no se envia. Si ya habia llegado al Google Sheet, seguira ahi.',
     textoSi:'Si, descartar', textoNo:'No, dejarlo'
   }, function(){
+    leerPendientes();
+    if(pendientes.indexOf(p)<0 || ocupado(p)){ toast('Ese cambio ya se envio o se esta enviando','warn'); return; }
+    if(p.payload.accion==='agregar') seguidores(p.tipo, p.payload).forEach(quitarPend);
     quitarPend(p);
-    if(p.payload.accion==='agregar') DB[p.tipo]=DB[p.tipo].filter(function(d){ return Number(d.no)!==Number(p.payload.no); });
+    if(p.payload.accion==='agregar') DB[p.tipo]=DB[p.tipo].filter(function(d){ return d.op!==p.payload.opId; });
     actualizarTabs(); render(); cargarDatosSheets(true);
     toast('Pendiente descartado');
   });
@@ -679,10 +790,24 @@ function aplicarPendientesLocal(tipo){
     var i = -1;
     for(var k=0;k<arr.length;k++){ if(Number(arr[k].no)===Number(pl.no)){ i=k; break; } }
     if(pl.accion==='agregar'){
-      if(i===-1) arr.push(separarMarca({no:pl.no,remite:pl.remite,resp:pl.resp,fecha:pl.fecha,asunto:pl.asunto,obs:pl.obs,nueva:true}));
+      if(arr.some(function(d){ return d.op===pl.opId; })) return;   // ya esta en pantalla
+      /* Otra persona ya ocupo ese N: el pendiente pasa al siguiente libre para no
+         confundirse con el documento ajeno. El N definitivo lo da el servidor. */
+      var ajeno = i!==-1 && (arr[i].op || arr[i].remite!==pl.remite || arr[i].asunto!==pl.asunto);
+      if(ajeno && !ocupado(p)){
+        var libre=maxLocal(tipo)+1;
+        guardarPendientes(function(){
+          seguidores(tipo,pl).forEach(function(q){ renumerar(q,libre); });
+          renumerar(p,libre); pl.reservado=0;
+        });
+        if(editOp===pl.opId && editNo!==null) editNo=libre;
+        i=-1;
+      }
+      if(i!==-1 && !ajeno) arr[i].op=pl.opId;
+      if(i===-1) arr.push(separarMarca({no:pl.no,remite:pl.remite,resp:pl.resp,fecha:pl.fecha,asunto:pl.asunto,obs:pl.obs,nueva:true,op:pl.opId}));
     } else if(pl.accion==='editar'){
       var obj = separarMarca({no:pl.no,remite:pl.remite,resp:pl.resp,fecha:pl.fecha,asunto:pl.asunto,obs:pl.obs});
-      if(i>=0) arr[i]=obj; else arr.push(obj);
+      if(i>=0){ if(arr[i].op) obj.op=arr[i].op; arr[i]=obj; } else arr.push(obj);
     } else if(pl.accion==='eliminar'){
       if(i>=0) arr.splice(i,1);
     }
@@ -692,21 +817,18 @@ function aplicarPendientesLocal(tipo){
 /* Reintenta enviar las operaciones pendientes una por una */
 var reenviando = false;
 function reenviarPendientes(){
+  if(reenviando) return;
+  leerPendientes();
   var p = pendPorEnviar()[0];
-  if(reenviando || !p) return;
+  if(!p) return;
   reenviando = true;
+  guardarPendientes(function(){ p.envia = {pestana:PESTANA, hasta:Date.now()+ENVIO_MS}; });
   apiPost(p.payload, function(err,res){
     reenviando = false;
     if(!err && res && res.ok){
-      quitarPend(p);
       /* Si el servidor tuvo que reasignar el N (ya estaba ocupado), lo reflejamos */
-      if(res.no && p.payload.accion==='agregar' && Number(res.no)!==Number(p.payload.no)){
-        var arr = DB[p.tipo]||[];
-        for(var k=0;k<arr.length;k++){
-          if(Number(arr[k].no)===Number(p.payload.no)){ arr[k].no = Number(res.no); break; }
-        }
-        toast('El N '+numeroOficial(p.payload)+' ya estaba ocupado. Se reasigno el N '+corregirMarca(p.tipo,p.payload,res.no),'warn');
-      }
+      var otroN = confirmarPend(p,res);
+      if(otroN) toast('El N '+numeroOficial(p.payload)+' ya estaba ocupado. Se reasigno el N '+otroN,'warn');
       syncStatus('ok', pendientes.length ? pendientes.length+' cambio(s) pendiente(s)' : 'Sincronizado');
       if(pendPorEnviar().length) setTimeout(reenviarPendientes, 800);
       else cargarDatosSheets(true);
@@ -720,7 +842,7 @@ function reenviarPendientes(){
 /* ===================== UTILIDADES ===================== */
 function showLoad(txt){ document.getElementById('load-txt').textContent=txt||'Procesando...'; document.getElementById('loading').classList.add('show'); }
 function hideLoad(){ document.getElementById('loading').classList.remove('show'); }
-function toast(msg,tipo){ var t=document.getElementById('toast'); t.textContent=msg; t.className='toast '+(tipo||'success')+' show'; setTimeout(function(){ t.classList.remove('show'); },3000); }
+function toast(msg,tipo){ var t=document.getElementById('toast'); t.textContent=msg; t.className='toast '+(tipo||'success')+' show'; clearTimeout(toast.t); toast.t=setTimeout(function(){ t.classList.remove('show'); },3000); }
 function syncStatus(e,txt){ document.getElementById('sync-dot').className='sync-dot s-'+e; document.getElementById('sync-txt').textContent=txt; }
 function getTipo(id){ for(var i=0;i<TIPOS.length;i++){if(TIPOS[i].id===id)return TIPOS[i];}return TIPOS[0]; }
 function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -808,10 +930,15 @@ function cargarDatosSheets(silencioso){
   if(!silencioso) syncStatus('load','Sincronizando con Sheets...');
   leerContadores();
   var mias=tiposPermitidos();
-  var pending=mias.length, errs=0, vacias=[];
+  var pending=mias.length, errs=0, vacias=[], foto=cambios, sesion=sesionN;
   for(var i=0;i<mias.length;i++){
     (function(t){
       apiGet(t.id,function(err,rows){
+        if(sesion!==sesionN) return;
+        if(foto!==cambios){      // se guardo algo mientras se leia: esta lectura es vieja
+          if(--pending===0) cargarDatosSheets(silencioso);
+          return;
+        }
         if(!err && Array.isArray(rows)){
           var descartadas = 0;
           var parsed = rows.filter(function(r){
@@ -824,7 +951,7 @@ function cargarDatosSheets(silencioso){
 
           diagLectura[t.id] = {ok:true, filas:rows.length, validas:parsed.length, descartadas:descartadas};
 
-          if(parsed.length > 0){
+          if(parsed.length > 0 || (hojasReales[t.id] && !descartadas)){
             DB[t.id] = parsed;
             origenDatos[t.id] = 'sheets';
             aplicarPendientesLocal(t.id);
@@ -889,15 +1016,16 @@ var usuariosDeSheets=false;   // hasta que sea true no se guarda la lista de usu
 /* Administradores: lista completa, sin claves si el servidor es el seguro */
 function cargarUsuarios(cb){
   apiGet('Usuarios',function(err,rows){
+    var leida=false;
     if(!err && Array.isArray(rows)){
       var lista=[];
       rows.forEach(function(r){
         if(!r[0]||String(r[0]).trim()===''||String(r[0]).toLowerCase()==='id') return;
         lista.push(leerRol({id:String(r[0]).trim(),nombre:String(r[1]||''),pass:String(r[2]||''),protegido:String(r[4]).toLowerCase()==='true'}, r[3]));
       });
-      if(lista.length){ USUARIOS=lista; usuariosDeSheets=true; rebuildLoginSelect(); }
+      if(lista.length){ USUARIOS=lista; usuariosDeSheets=leida=true; rebuildLoginSelect(); }
     }
-    if(cb) cb(usuariosDeSheets);
+    if(cb) cb(leida);
   });
 }
 /* Averigua que servidor hay y llena la lista de nombres. cb(true) si hubo respuesta */
@@ -948,6 +1076,7 @@ function doLogin(){
 }
 function iniciarSesion(u){
   document.getElementById('l-pass').value='';
+    sesionN++;
     usuarioActual=u;
     archivoAnio=null;   // siempre se entra al anio en curso
     document.getElementById('hdr-nombre').textContent=u.nombre;
@@ -992,6 +1121,7 @@ function intentarSalir(){
 function doLogout(){
   ['dbs-resp-pill','dbs-resp-aviso'].forEach(function(id){ var e=document.getElementById(id); if(e) e.parentNode.removeChild(e); });
   if(reloadTimer){ clearInterval(reloadTimer); reloadTimer=null; }
+  sesionN++;
   usuarioActual=null; TOKEN=null; BITACORA=[];
   if(servidorSeguro){ USUARIOS=[]; usuariosDeSheets=false; }
   TIPOS.forEach(function(t){ DB[t.id]=[]; origenDatos[t.id]='ninguno'; });
@@ -1127,6 +1257,7 @@ function render(){
   todos.forEach(function(d){ veces[d.n]=(veces[d.n]||0)+1; });
 
   if(sortCol){ datos.sort(function(a,b){
+    if(sortCol==='fecha'){ var c=claveFecha(a.fecha).localeCompare(claveFecha(b.fecha)); return sortAsc?c:-c; }
     var va=sortCol==='no'?Number(a[sortCol])||0:String(a[sortCol]||'').toLowerCase();
     var vb=sortCol==='no'?Number(b[sortCol])||0:String(b[sortCol]||'').toLowerCase();
     return sortAsc?(va>vb?1:va<vb?-1:0):(va<vb?1:va>vb?-1:0);
@@ -1187,7 +1318,7 @@ function abrirModal(confirmado){
     }, function(){ abrirModal(true); });
     return;
   }
-  editIdx=null; editNo=null; numeroReservado=null;
+  editIdx=null; editNo=null; editOp=null; numeroReservado=null;
   noNuevo=0; baseNuevo=baseN; anioNuevo=anioN;
   var t=getTipo(tipoActual);
   document.getElementById('m-icon').innerHTML=t.icon;
@@ -1233,13 +1364,20 @@ function abrirModal(confirmado){
   modalSnapshot = fotoModal();
 }
 
+/* El servidor busca por numero: con un N repetido se tocaria el documento equivocado */
+function repetido(no){
+  var n=(DB[tipoActual]||[]).filter(function(d){ return Number(d.no)===Number(no); }).length;
+  if(n>1) toast('Este N esta repetido. Para no tocar el equivocado, corrija el numero en el Google Sheet.','warn');
+  return n>1;
+}
 function editarDoc(no){
+  if(repetido(no)) return;
   var arr=(DB[tipoActual]||[]);
   var idx=-1;
   for(var k=0;k<arr.length;k++){ if(Number(arr[k].no)===Number(no)){ idx=k; break; } }
   var d=arr[idx];
   if(!d){ toast('Registro no encontrado, recargue la pagina','warn'); return; }
-  editIdx=idx; editNo=d.no;
+  editIdx=idx; editNo=d.no; editOp=d.op||null;
   var t=getTipo(tipoActual);
   document.getElementById('m-icon').innerHTML=t.icon;
   document.getElementById('m-titulo').textContent='Editar '+t.label+' #'+d.n;
@@ -1358,7 +1496,14 @@ document.getElementById('m-fecha-picker').addEventListener('change',function(){
 });
 
 /* ===================== GUARDAR ===================== */
+function fechaValida(f){
+  var m=String(f||'').match(/^(\d{1,2})\/(\d{1,2})\/(?:20)?(\d{2})$/);
+  if(!m) return false;
+  var d=new Date(2000+Number(m[3]), Number(m[2])-1, Number(m[1]));
+  return d.getMonth()===Number(m[2])-1 && d.getDate()===Number(m[1]);
+}
 function guardar(){
+  leerPendientes();   // otra pestana pudo ocupar o mover un N
   var no;
   if(editIdx!==null){
     no = editNo;
@@ -1374,6 +1519,9 @@ function guardar(){
   var fecha=document.getElementById('m-fecha').value.trim();
   if(!remite&&!asunto){toast('Complete al menos Destinatario o Asunto','warn');return;}
   if(!fecha){toast('Ingrese la fecha','warn');return;}
+  // Una fecha vieja mal escrita no impide corregir el resto del registro
+  var fechaAntes=(editIdx!==null && modalSnapshot.split('|')[0]===fecha);
+  if(!fechaAntes && !fechaValida(fecha)){toast('La fecha no es valida. Escribala como dia/mes/anio: 05/03/26','warn');return;}
   guardandoAhora=true;
   showLoad('Guardando...');
   var obj={no:no,remite:remite,resp:resp,fecha:fecha,asunto:asunto,obs:obs,nueva:true};
@@ -1386,6 +1534,7 @@ function guardar(){
       numerarTipo(tipoActual);
       var ant=DB[tipoActual][iEd];
       if(ant.anio>ANIO_BASE) marca={n:ant.n, anio:ant.anio};
+      if(ant.op) obj.op=ant.op;
     }
     if(iEd>=0) DB[tipoActual][iEd]=obj; else DB[tipoActual].push(obj);
   } else {
@@ -1408,19 +1557,24 @@ function guardar(){
   var payload={accion:accion,tipo:tipoActual,no:no,remite:remite,resp:resp,fecha:fecha,
     asunto:asunto,obs:conMarca(obs,marca),usuario:usuarioActual?usuarioActual.nombre:'?',
     opId:nuevoOpId(), reservado:(numeroReservado?1:0)};
-  var tipoGuardado = tipoActual;
+  if(accion==='agregar') obj.op=payload.opId;
+  // Si ese registro aun no llega al Sheet, el cambio espera detras de el
+  if(accion==='editar' && pendDe(tipoActual,no)){
+    agregarPend(payload,true);
+    guardandoAhora=false; hideLoad(); cerrarModal(true); editIdx=null; editNo=null;
+    actualizarTabs(); poblarResp(); render();
+    toast('Cambio anotado. Se envia despues del registro pendiente','warn');
+    reenviarPendientes();
+    return;
+  }
   var pend = agregarPend(payload);
   apiPost(payload,function(err,res){
     guardandoAhora=false; hideLoad();
     if(!err&&res&&res.ok){
-      quitarPend(pend);
       // El servidor puede devolver otro N si el pedido ya estaba ocupado
-      if(res.no && accion==='agregar' && Number(res.no)!==Number(payload.no)){
-        var arr=DB[tipoGuardado]||[];
-        for(var k=0;k<arr.length;k++){
-          if(Number(arr[k].no)===Number(payload.no)){ arr[k].no=Number(res.no); break; }
-        }
-        toast('El N '+numeroOficial(payload)+' ya estaba ocupado en el Sheet. Se guardo como N '+corregirMarca(tipoGuardado,payload,res.no),'warn');
+      var otroN=confirmarPend(pend,res);
+      if(otroN){
+        toast('El N '+numeroOficial(payload)+' ya estaba ocupado en el Sheet. Se guardo como N '+otroN,'warn');
       } else {
         toast(accion==='editar'?'Registro actualizado':'Registro guardado');
       }
@@ -1439,6 +1593,7 @@ function guardar(){
 
 /* ===================== ELIMINAR ===================== */
 function eliminarDoc(no){
+  if(repetido(no)) return;
   var arr=(DB[tipoActual]||[]);
   var idx=-1;
   for(var k=0;k<arr.length;k++){ if(Number(arr[k].no)===Number(no)){ idx=k; break; } }
@@ -1452,17 +1607,27 @@ function eliminarDoc(no){
   }, function(){ eliminarConfirmado(tipoActual, d); });
 }
 function eliminarConfirmado(tipo, d){
-  var idx=DB[tipo].findIndex(function(x){ return Number(x.no)===Number(d.no); });
+  leerPendientes();
+  var idx = d.op ? DB[tipo].findIndex(function(x){ return x.op===d.op; }) : -1;
+  if(idx<0) idx=DB[tipo].findIndex(function(x){ return Number(x.no)===Number(d.no) && (!d.op || (x.remite===d.remite && x.asunto===d.asunto)); });
+  if(idx>=0) d=DB[tipo][idx];
   if(idx<0){ toast('Registro no encontrado, recargue la pagina','warn'); return; }
   guardandoAhora=true;
   showLoad('Eliminando...');
   DB[tipo].splice(idx,1);
   var payload={accion:'eliminar',tipo:tipo,no:d.no,usuario:usuarioActual?usuarioActual.nombre:'?',opId:nuevoOpId()};
+  if(pendDe(tipo,d.no)){
+    agregarPend(payload,true);
+    guardandoAhora=false; hideLoad(); actualizarTabs(); poblarResp(); render();
+    toast('Eliminacion anotada. Se envia despues del registro pendiente','warn');
+    reenviarPendientes();
+    return;
+  }
   var pend = agregarPend(payload);
   apiPost(payload,function(err,res){
     guardandoAhora=false; hideLoad();
     if(!err&&res&&res.ok){
-      quitarPend(pend);
+      confirmarPend(pend,res);
       syncStatus('ok', pendientes.length ? pendientes.length+' cambio(s) pendiente(s)' : 'Sincronizado');
       toast('Registro eliminado');
     }
@@ -1579,10 +1744,16 @@ function cerrarDiag(){ document.getElementById('modal-diag').classList.remove('s
 
 /* ===================== USUARIOS ===================== */
 function abrirUsuarios(){
-  renderUsuarios();
-  if(!usuariosDeSheets) cargarUsuarios(renderUsuarios);
-  document.getElementById('modal-usu').classList.add('show');
+  // Siempre la lista actual del servidor: guardar sobre una vieja borraria lo que hizo otro administrador
+  showLoad('Cargando usuarios...');
+  cargarUsuarios(function(ok){
+    hideLoad();
+    if(!usuarioActual) return;
+    if(!ok){ toast('No se pudo leer la lista de usuarios','error'); return; }
+    mostrarUsuarios();
+  });
 }
+function mostrarUsuarios(){ renderUsuarios(); document.getElementById('modal-usu').classList.add('show'); }
 function cerrarUsuarios(){ document.getElementById('modal-usu').classList.remove('show'); }
 
 function renderUsuarios(){
@@ -1615,14 +1786,14 @@ function toggleRol(i){
   var u=USUARIOS[i], nuevo=u.rol==='admin'?'usuario':'admin';
   confirmar({icono:'&#128100;', titulo:'Cambiar rol', mensaje:'<b>'+esc(u.nombre)+'</b> pasara a ser <b>'+(nuevo==='admin'?'administrador':'usuario')+'</b>.',
     nota:nuevo==='admin'?'Podra eliminar registros y administrar usuarios.':'', notaSuave:true, textoSi:'Si, cambiar', textoNo:'No, cancelar', claseSi:'btn-primary'
-  }, function(){ u.rol=nuevo; guardarUsuariosEnSheets(); renderUsuarios(); rebuildLoginSelect(); toast('Rol de '+u.nombre+' cambiado'); });
+  }, function(){ u.rol=nuevo; guardarUsuariosEnSheets('Rol de '+u.nombre+' cambiado'); renderUsuarios(); rebuildLoginSelect(); });
 }
 function cambiarPass(i){
   if(!puedeGuardarUsuarios()) return;
   var u=USUARIOS[i], nueva=prompt('Nueva contrasena para '+u.nombre+':');
   if(nueva===null) return;
   if(nueva.trim().length<4){ toast('Contrasena muy corta (minimo 4 caracteres)','warn'); return; }
-  u.pass=nueva.trim(); guardarUsuariosEnSheets(); renderUsuarios(); toast('Contrasena de '+u.nombre+' actualizada');
+  u.pass=nueva.trim(); guardarUsuariosEnSheets('Contrasena de '+u.nombre+' actualizada'); renderUsuarios();
 }
 var permisosU=null;
 function abrirPermisos(i){
@@ -1637,21 +1808,29 @@ function abrirPermisos(i){
   cerrarUsuarios();
   document.getElementById('modal-permisos').classList.add('show');
 }
-function cerrarPermisos(){ document.getElementById('modal-permisos').classList.remove('show'); permisosU=null; abrirUsuarios(); }
+function cerrarPermisos(){ document.getElementById('modal-permisos').classList.remove('show'); permisosU=null; mostrarUsuarios(); }
 function guardarPermisos(){
   var t=[].slice.call(document.querySelectorAll('#perm-checks input:checked')).map(function(c){ return c.value; });
   if(!t.length){ toast('Seleccione al menos una seccion','warn'); return; }
-  permisosU.tabs=t; guardarUsuariosEnSheets(); toast('Permisos guardados. Se aplican cuando vuelva a entrar.'); cerrarPermisos();
+  permisosU.tabs=t; guardarUsuariosEnSheets('Permisos guardados. Se aplican cuando vuelva a entrar.'); cerrarPermisos();
 }
 
 /* ===================== ACTIVIDAD Y BITACORA =====================
    La bitacora la escribe el servidor (hoja Bitacora); aqui solo se lee. */
 var BITACORA=[];
+/* Fecha y hora locales; sin hora cuando la celda solo trae la fecha */
+function fechaHora(v){
+  var s=String(v||''), d=/^\d{4}-\d\d-\d\dT/.test(s) ? new Date(s) : null;
+  if(!d || isNaN(d)) return s;
+  var dos=function(n){ return ('0'+n).slice(-2); };
+  var f=dos(d.getDate())+'/'+dos(d.getMonth()+1)+'/'+String(d.getFullYear()).slice(2);
+  return (d.getHours()||d.getMinutes()) ? f+' '+dos(d.getHours())+':'+dos(d.getMinutes()) : f;
+}
 function cargarBitacora(cb){
   apiGet('Bitacora',function(err,rows){
     if(!err && Array.isArray(rows)){
       BITACORA=rows.filter(function(r){ return r[0] && String(r[0]).toUpperCase()!=='FECHA'; }).map(function(r){
-        return {fecha:limpiarFecha(r[0]), usuario:String(r[1]||''), accion:String(r[2]||''), tipo:String(r[3]||''), no:String(r[4]||''), detalle:String(r[5]||'')};
+        return {fecha:fechaHora(r[0]), usuario:String(r[1]||''), accion:String(r[2]||''), tipo:String(r[3]||''), no:String(r[4]||''), detalle:String(r[5]||'')};
       }).reverse();
     }
     if(cb) cb(err);
@@ -1665,7 +1844,7 @@ function noBitacora(b){
   return 'N '+(no-mejor)+(anio>ANIO_BASE?' de '+anio:'');
 }
 function claveFecha(f){
-  var m=String(f||'').match(/^(\d{1,2})\/(\d{1,2})\/(?:20)?(\d{2})$/);
+  var m=String(f||'').match(/^(\d{1,2})\/(\d{1,2})\/(?:20)?(\d{2})(?=$|[ ,])/);   // puede traer hora detras
   return m ? m[3]+('0'+m[2]).slice(-2)+('0'+m[1]).slice(-2) : '';
 }
 function abrirActividad(){
@@ -1735,16 +1914,16 @@ function actTab(tab){
 
 function agregarUsuario(){
   var nombre=document.getElementById('u-nombre').value.trim();
-  var id=document.getElementById('u-id').value.trim();
+  var id=document.getElementById('u-id').value.trim().toLowerCase().replace(/\s+/g,'');
   var pass=document.getElementById('u-pass').value.trim();
   var rol=document.getElementById('u-rol').value;
   if(!nombre||!id||!pass){toast('Complete todos los campos','warn');return;}
   if(!puedeGuardarUsuarios()) return;
-  if(USUARIOS.some(function(u){return u.id===id;})){toast('Ese ID ya existe','warn');return;}
+  if(USUARIOS.some(function(u){return u.id.toLowerCase()===id;})){toast('Ese ID ya existe','warn');return;}
   USUARIOS.push({id:id,nombre:nombre,pass:pass,rol:rol,protegido:false,tabs:TODOS_TIPOS.slice()});
-  guardarUsuariosEnSheets();
+  guardarUsuariosEnSheets('Usuario agregado');
   document.getElementById('u-nombre').value=''; document.getElementById('u-id').value=''; document.getElementById('u-pass').value='';
-  renderUsuarios(); rebuildLoginSelect(); toast('Usuario agregado');
+  renderUsuarios(); rebuildLoginSelect();
 }
 
 function eliminarUsuario(i){
@@ -1755,16 +1934,17 @@ function eliminarUsuario(i){
     nota:'Ya no podra entrar al sistema. Sus documentos se conservan.', textoSi:'Si, eliminar', textoNo:'No, cancelar'
   }, function(){
     USUARIOS.splice(USUARIOS.indexOf(u),1);
-    guardarUsuariosEnSheets(); renderUsuarios(); rebuildLoginSelect(); toast('Usuario eliminado');
+    guardarUsuariosEnSheets('Usuario eliminado'); renderUsuarios(); rebuildLoginSelect();
   });
 }
 
-function guardarUsuariosEnSheets(){
+function guardarUsuariosEnSheets(aviso){   // aviso: solo se muestra cuando el servidor confirma
   var filas=USUARIOS.map(function(u){return [u.id,u.nombre,u.pass,escribirRol(u),u.protegido?'true':'false'];});
   apiPost({accion:'reescribir',tipo:'Usuarios',filas:filas},function(err,res){
     if(!err&&res&&res.ok){
       if(servidorSeguro) USUARIOS.forEach(function(u){ u.pass=''; });
       syncStatus('ok','Sincronizado');
+      if(aviso) toast(aviso);
     } else {
       syncStatus('err','Error guardando usuarios');
       toast('No se guardo el cambio de usuarios: '+((res&&res.error)||'sin conexion'),'error');
@@ -1971,7 +2151,7 @@ window.addEventListener('beforeunload',function(e){
 
   var generando = false;
   function generar(){
-    if(generando) return;
+    if(generando || !soyAdmin()) return;
     var res = armarHojas();
     if(!res.total){
       alert('Todavia no hay informacion cargada para respaldar.\n\nEspera a que diga "Sincronizado con Sheets" e intenta de nuevo.');
